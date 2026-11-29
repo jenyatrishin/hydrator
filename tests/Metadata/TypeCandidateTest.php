@@ -54,7 +54,7 @@ class TypeCandidateTest extends TestCase
     }
 
     /**
-     * @return iterable
+     * @return iterable<string, array<int, mixed>>
      */
     public static function correctTypesDataProvider(): iterable
     {
@@ -68,7 +68,7 @@ class TypeCandidateTest extends TestCase
     }
 
     /**
-     * @return iterable
+     * @return iterable<string, array<int, mixed>>
      */
     public static function incorrectTypesDataProvider(): iterable
     {

@@ -1,7 +1,8 @@
 {
     "name": "jentry/hydrator",
-    "description": "Fast PHP hydrator with the latest PHP features",
+    "description": "Fast PHP hydrator",
     "type": "library",
+    "license": "MIT",
     "version": "0.0.1",
     "require": {
         "php": ">=8.6"

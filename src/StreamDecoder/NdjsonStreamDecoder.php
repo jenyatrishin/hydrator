@@ -7,8 +7,11 @@ use Jentry\Hydrator\StreamDecoderInterface;
 
 final class NdjsonStreamDecoder implements StreamDecoderInterface
 {
+    /**
+     * @param int<1, max> $maxLineLength
+     */
     public function __construct(
-        private int $maxLineLength = 65536,
+        private readonly int $maxLineLength = 65536,
     ) {}
 
     public function decode(mixed $stream): \Generator

@@ -23,7 +23,7 @@ final readonly class CustomerProfileDto
         public(set) array $addresses = [],
         #[MapFrom(source: 'secret_token', ignoreExtract: true)]
         public(set) ?string $secretToken = null,
-        #[MapFrom(source: 'registered_at', normalize: static function (\DateTimeImmutable $date): string {return $date->format('Y-m-d');})]
+        #[MapFrom(source: 'registered_at', normalize: static function (\DateTimeImmutable $date): string {return $date->format('Y-m-d');})]// @phpstan-ignore-line
         public(set) ?\DateTimeImmutable $registeredAt = null,
     ) {
     }

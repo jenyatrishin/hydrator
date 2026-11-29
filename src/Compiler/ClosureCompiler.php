@@ -7,6 +7,7 @@ use Jentry\Hydrator\Metadata\ClassBlueprint;
 use Jentry\Hydrator\Metadata\PropertyBlueprint;
 use Jentry\Hydrator\Metadata\TypeCandidate;
 use BackedEnum;
+use ReflectionEnum;
 
 final class ClosureCompiler
 {
@@ -237,19 +238,24 @@ final class ClosureCompiler
         }
 
         $types = $prop->types;
-        if (count($types) === 1) {
-            $type = array_first($types);
-        } else {
-            $sortedTypes = $types;
-            usort($sortedTypes, static fn (TypeCandidate $a, TypeCandidate $b) => $a->priority() <=> $b->priority());
-            $type = array_first($sortedTypes);
-        }
-
-        if (is_null($type)) {
+        if ($types === []) {
             return "            {$keyExport} => {$propAccess},";
         }
 
-        if ($type->isBuiltin || !$type->name) {
+        if (count($types) === 1) {
+            return $this->compileSingleExtractEntry($types[0], $prop, $keyExport, $propAccess);
+        }
+
+        return $this->compileUnionExtractEntry($types, $prop, $keyExport, $propAccess);
+    }
+
+    private function compileSingleExtractEntry(
+        TypeCandidate $type,
+        PropertyBlueprint $prop,
+        string $keyExport,
+        string $propAccess,
+    ): string {
+        if ($type->isBuiltin || $type->name === '') {
             return "            {$keyExport} => {$propAccess},";
         } elseif ($type->isEnum()) {
             $op = $prop->allowsNull ? '?->' : '->';
@@ -266,6 +272,46 @@ final class ClosureCompiler
             return "            {$keyExport} => {$expr},";
         }
         return "            {$keyExport} => {$propAccess},";
+    }
+
+    /**
+     * @param list<TypeCandidate> $types
+     */
+    private function compileUnionExtractEntry(
+        array $types,
+        PropertyBlueprint $prop,
+        string $keyExport,
+        string $propAccess,
+    ): string {
+        $sortedTypes = $types;
+        usort($sortedTypes, static fn (TypeCandidate $a, TypeCandidate $b): int => $a->priority() <=> $b->priority());
+
+        $arms = [];
+        foreach ($sortedTypes as $type) {
+            if ($type->isBuiltin || $type->name === '') {
+                continue;
+            }
+
+            $fqcn = '\\' . ltrim($type->name, '\\');
+
+            if ($type->isEnum()) {
+                $arms[] = "                {$propAccess} instanceof {$fqcn} => {$propAccess}->value,";
+            } elseif ($type->isDateTime()) {
+                $format = $prop->dateFormat ? var_export($prop->dateFormat, true) : "\\DateTimeInterface::ATOM";
+                $arms[] = "                {$propAccess} instanceof {$fqcn} => {$propAccess}->format({$format}),";
+            } elseif ($type->isDto()) {
+                $arms[] = "                {$propAccess} instanceof {$fqcn} => \$hydrator->extract({$propAccess}),";
+            }
+        }
+
+        if ($arms === []) {
+            return "            {$keyExport} => {$propAccess},";
+        }
+
+        $arms[] = "                default => {$propAccess},";
+        $armsCode = implode("\n", $arms);
+
+        return "            {$keyExport} => match (true) {\n{$armsCode}\n            },";
     }
 
     private function compileTypeResolution(PropertyBlueprint $prop, string $var, string $keyExport): string
@@ -312,16 +358,17 @@ final class ClosureCompiler
     {
         // 1. DateTimeImmutable / DateTimeInterface
         if ($type->isDateTime()) {
-            $dtClass = ($type->name === \DateTimeInterface::class)
+            $declaredType = '\\' . ltrim($type->name, '\\');
+            $dtClass = ($declaredType === '\\' . \DateTimeInterface::class)
                 ? '\\DateTimeImmutable'
-                : '\\' . ltrim($type->name, '\\');
+                : $declaredType;
 
             if ($prop->dateFormat !== null) {
                 $fmt = var_export('!' . ltrim($prop->dateFormat, '!'), true);
                 $rawFmt = var_export($prop->dateFormat, true);
 
                 return <<<PHP
-                        if (\$val instanceof {$dtClass}) {
+                        if (\$val instanceof {$declaredType}) {
                             {$var} = \$val;
                         } elseif (\is_string(\$val)) {
                             \$dt = {$dtClass}::createFromFormat({$fmt}, \$val);
@@ -330,20 +377,20 @@ final class ClosureCompiler
                             }
                             {$var} = \$dt;
                         } else {
-                            throw new \TypeError('Expected date string or {$dtClass}, got ' . \get_debug_type(\$val));
+                            throw new \TypeError('Expected date string or {$declaredType}, got ' . \get_debug_type(\$val));
                         }
             PHP;
             }
 
             return <<<PHP
-                        if (\$val instanceof {$dtClass}) {
+                        if (\$val instanceof {$declaredType}) {
                             {$var} = \$val;
                         } elseif (\is_string(\$val) && \$val !== '') {
                             {$var} = new {$dtClass}(\$val);
                         } elseif (\is_int(\$val)) {
                             {$var} = (new {$dtClass}())->setTimestamp(\$val);
                         } else {
-                            throw new \TypeError('Expected date string, timestamp or {$dtClass}, got ' . \get_debug_type(\$val));
+                            throw new \TypeError('Expected date string, timestamp or {$declaredType}, got ' . \get_debug_type(\$val));
                         }
         PHP;
         }
@@ -351,13 +398,14 @@ final class ClosureCompiler
         // 2. BackedEnum
         if ($type->isEnum()) {
             $enumClass = '\\' . ltrim($type->name, '\\');
+            $backingCheck = $this->getEnumBackingCheck($type);
             return <<<PHP
                         if (\$val instanceof {$enumClass}) {
                             {$var} = \$val;
-                        } elseif (\is_int(\$val) || \is_string(\$val)) {
+                        } elseif ({$backingCheck['condition']}) {
                             {$var} = {$enumClass}::from(\$val);
                         } else {
-                            throw new \TypeError('Enum {$enumClass} expects int|string, got ' . \get_debug_type(\$val));
+                            throw new \TypeError('Enum {$enumClass} expects {$backingCheck['expected']}, got ' . \get_debug_type(\$val));
                         }
         PHP;
         }
@@ -384,6 +432,36 @@ final class ClosureCompiler
                         }
                         {$var} = {$cast};
     PHP;
+    }
+
+    /**
+     * @return array{condition: string, expected: string}
+     */
+    private function getEnumBackingCheck(TypeCandidate $type): array
+    {
+        $enumName = ltrim($type->name, '\\');
+        if (enum_exists($enumName)) {
+            $backingType = (new ReflectionEnum($enumName))->getBackingType()?->getName();
+
+            if ($backingType === 'int') {
+                return [
+                    'condition' => '\is_int($val)',
+                    'expected' => 'int',
+                ];
+            }
+
+            if ($backingType === 'string') {
+                return [
+                    'condition' => '\is_string($val)',
+                    'expected' => 'string',
+                ];
+            }
+        }
+
+        return [
+            'condition' => '(\is_int($val) || \is_string($val))',
+            'expected' => 'int|string',
+        ];
     }
 
     /**
@@ -438,21 +516,23 @@ final class ClosureCompiler
     foreach ($types as $type) {
         if ($type->isEnum()) {
             $enumClass = '\\' . ltrim($type->name, '\\');
+            $backingCheck = $this->getEnumBackingCheck($type);
             $lines[] = <<<PHP
                         if (!{$AssignDone} && \$val instanceof {$enumClass}) {
                             {$var} = \$val;
                             {$AssignDone} = true;
-                        } elseif (!{$AssignDone} && (\is_int(\$val) || \is_string(\$val)) && (null !== (\$enumVal = {$enumClass}::tryFrom(\$val)))) {
+                        } elseif (!{$AssignDone} && {$backingCheck['condition']} && (null !== (\$enumVal = {$enumClass}::tryFrom(\$val)))) {
                             {$var} = \$enumVal;
                             {$AssignDone} = true;
                         }
             PHP;
         } elseif ($type->isDateTime()) {
-            $dtClass = ($type->name === \DateTimeInterface::class)
+            $declaredType = '\\' . ltrim($type->name, '\\');
+            $dtClass = ($declaredType === '\\' . \DateTimeInterface::class)
                 ? '\\DateTimeImmutable'
-                : '\\' . ltrim($type->name, '\\');
+                : $declaredType;
             $lines[] = <<<PHP
-                        if (!{$AssignDone} && \$val instanceof {$dtClass}) {
+                        if (!{$AssignDone} && \$val instanceof {$declaredType}) {
                             {$var} = \$val;
                             {$AssignDone} = true;
                         } elseif (!{$AssignDone} && \is_string(\$val) && (\$ts = \strtotime(\$val)) !== false) {

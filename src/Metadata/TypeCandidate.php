@@ -36,7 +36,7 @@ final readonly class TypeCandidate
         public bool $isBuiltin,
     ) {
         if (in_array($name, self::BUILD_IN_TYPES) && !$this->isBuiltin) {
-            throw new HydrationException(["Type candidate '$name' is not built in"]);
+            throw new HydrationException(['Type candidate init error' => "Type candidate '$name' is not built in"]);
         }
     }
 

@@ -7,9 +7,13 @@ use Jentry\Hydrator\StreamDecoderInterface;
 
 final class JsonArrayStreamDecoder implements StreamDecoderInterface
 {
+    /**
+     * @param int<1, max> $chunkSize
+     */
     public function __construct(
-        private int $chunkSize = 8192,
-    ) {}
+        private readonly int $chunkSize = 8192
+    ) {
+    }
 
     public function decode(mixed $stream): \Generator
     {
@@ -70,10 +74,9 @@ final class JsonArrayStreamDecoder implements StreamDecoderInterface
                         $decoded = \json_decode($jsonObject, true, 512, \JSON_THROW_ON_ERROR);
                         yield $index++ => $decoded;
 
-                        // Очищаем обработанную часть буфера, чтобы не расти в памяти
                         $buffer = \substr($buffer, $i + 1);
                         $totalLen = \strlen($buffer);
-                        $i = -1; // Сброс индекса под урезанный буфер
+                        $i = -1;
                         $objectStart = null;
                     }
                 }

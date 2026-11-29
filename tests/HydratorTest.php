@@ -11,8 +11,12 @@ use Jentry\Hydrator\Tests\Fixture\{
     CustomerAddress,
     CustomerName,
     CustomerProfileDto,
+    DateTimeInterfaceDto,
+    EnumUnionDto,
     NonPromotedDto,
+    Priority,
     TestCustomerDto,
+    UnionExtractDto,
 };
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -458,6 +462,104 @@ class HydratorTest extends TestCase
     }
 
     /**
+     * @param UnionExtractDto $dto
+     * @param array<string, mixed> $expected
+     * @return void
+     */
+    #[DataProvider('unionExtractDataProvider')]
+    public function testExtractUnionTypedProperties(UnionExtractDto $dto, array $expected): void
+    {
+        $hydrator = $this->getHydrator();
+        self::assertSame($expected, $hydrator->extract($dto));
+    }
+
+    /**
+     * @return iterable<string, array{0: UnionExtractDto, 1: array<string, mixed>}>
+     */
+    public static function unionExtractDataProvider(): iterable
+    {
+        yield 'complex values in union properties' => [
+            new UnionExtractDto(
+                id: 1,
+                status: AddressType::BILLING,
+                scheduledAt: new \DateTimeImmutable('2025-01-15T10:00:00+00:00'),
+                formattedDate: new \DateTimeImmutable('2025-01-15T10:00:00+00:00'),
+                location: new Address(id: 5, street: 'Elm St'),
+                flexible: new Address(id: 6, street: 'Oak St'),
+            ),
+            [
+                'id' => 1,
+                'status' => 'billing',
+                'scheduledAt' => '2025-01-15T10:00:00+00:00',
+                'formattedDate' => '2025-01-15',
+                'location' => ['id' => 5, 'street' => 'Elm St'],
+                'flexible' => ['id' => 6, 'street' => 'Oak St'],
+            ],
+        ];
+
+        yield 'scalar fallback values in union properties' => [
+            new UnionExtractDto(
+                id: 'ext-42',
+                status: 'custom-status',
+                scheduledAt: 'tbd',
+                formattedDate: 'unknown',
+                location: 'Remote',
+                flexible: 'raw-string',
+            ),
+            [
+                'id' => 'ext-42',
+                'status' => 'custom-status',
+                'scheduledAt' => 'tbd',
+                'formattedDate' => 'unknown',
+                'location' => 'Remote',
+                'flexible' => 'raw-string',
+            ],
+        ];
+
+        yield 'null values in nullable union properties' => [
+            new UnionExtractDto(id: 2),
+            [
+                'id' => 2,
+                'status' => null,
+                'scheduledAt' => null,
+                'formattedDate' => null,
+                'location' => null,
+                'flexible' => null,
+            ],
+        ];
+
+        yield 'enum variant in multi-complex union' => [
+            new UnionExtractDto(
+                id: 3,
+                flexible: AddressType::SHIPPING,
+            ),
+            [
+                'id' => 3,
+                'status' => null,
+                'scheduledAt' => null,
+                'formattedDate' => null,
+                'location' => null,
+                'flexible' => 'shipping',
+            ],
+        ];
+
+        yield 'datetime variant in multi-complex union' => [
+            new UnionExtractDto(
+                id: 4,
+                flexible: new \DateTimeImmutable('2026-03-20T08:30:00+00:00'),
+            ),
+            [
+                'id' => 4,
+                'status' => null,
+                'scheduledAt' => null,
+                'formattedDate' => null,
+                'location' => null,
+                'flexible' => '2026-03-20T08:30:00+00:00',
+            ],
+        ];
+    }
+
+    /**
      * @return void
      */
     public function testToJsonDefaultFlagsPreservesUnicode(): void
@@ -640,6 +742,65 @@ class HydratorTest extends TestCase
                 primaryAddress: new Address(id: 20, street: 'Oak St'),
             ),
         ];
+
+        yield 'enum union dto falls through mismatched backing types without TypeError' => [
+            [
+                'stringEnumOrInt' => 123,
+                'intEnumOrString' => 'custom',
+                'mixedEnums' => 2,
+            ],
+            EnumUnionDto::class,
+            new EnumUnionDto(
+                stringEnumOrInt: 123,
+                intEnumOrString: 'custom',
+                mixedEnums: Priority::HIGH,
+                singleIntEnum: Priority::LOW,
+            ),
+        ];
+
+        yield 'enum union dto hydrates matching string and int backing values' => [
+            [
+                'stringEnumOrInt' => 'billing',
+                'intEnumOrString' => 1,
+                'mixedEnums' => 'shipping',
+                'singleIntEnum' => 2,
+            ],
+            EnumUnionDto::class,
+            new EnumUnionDto(
+                stringEnumOrInt: AddressType::BILLING,
+                intEnumOrString: Priority::LOW,
+                mixedEnums: AddressType::SHIPPING,
+                singleIntEnum: Priority::HIGH,
+            ),
+        ];
+
+        yield 'datetime interface dto accepts mutable DateTime instances' => [
+            [
+                'occurredAt' => new \DateTime('2025-05-01T12:00:00+00:00'),
+                'scheduledOn' => new \DateTime('2025-05-02 00:00:00', new \DateTimeZone('UTC')),
+                'flexibleDate' => new \DateTime('2025-05-03T15:30:00+00:00'),
+            ],
+            DateTimeInterfaceDto::class,
+            new DateTimeInterfaceDto(
+                occurredAt: new \DateTime('2025-05-01T12:00:00+00:00'),
+                scheduledOn: new \DateTime('2025-05-02 00:00:00', new \DateTimeZone('UTC')),
+                flexibleDate: new \DateTime('2025-05-03T15:30:00+00:00'),
+            ),
+        ];
+
+        yield 'datetime interface dto hydrates date strings into DateTimeImmutable' => [
+            [
+                'occurredAt' => '2025-05-01T12:00:00+00:00',
+                'scheduledOn' => '2025-05-02',
+                'flexibleDate' => '2025-05-03T15:30:00+00:00',
+            ],
+            DateTimeInterfaceDto::class,
+            new DateTimeInterfaceDto(
+                occurredAt: new \DateTimeImmutable('2025-05-01T12:00:00+00:00'),
+                scheduledOn: new \DateTimeImmutable('2025-05-02 00:00:00'),
+                flexibleDate: new \DateTimeImmutable('2025-05-03T15:30:00+00:00'),
+            ),
+        ];
     }
 
     /**
@@ -693,6 +854,17 @@ class HydratorTest extends TestCase
             ['id' => 1, 'name' => 'Alice', 'addressType' => 'unknown'],
             CustomerProfileDto::class,
             ['addressType'],
+        ];
+
+        yield 'wrong scalar type for int backed enum' => [
+            [
+                'stringEnumOrInt' => 1,
+                'intEnumOrString' => 'ok',
+                'mixedEnums' => 1,
+                'singleIntEnum' => '1',
+            ],
+            EnumUnionDto::class,
+            ['singleIntEnum'],
         ];
 
         yield 'nested dto validation errors preserve field path' => [
