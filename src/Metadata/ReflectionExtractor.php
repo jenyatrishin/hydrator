@@ -11,23 +11,33 @@ use ReflectionProperty;
 
 final class ReflectionExtractor
 {
-    /** @var array<class-string, ClassBlueprint> */
+    /** @var array<class-string, ClassBlueprint<object>> */
     private array $memoryCache = [];
 
     /**
      * @template T of object
      * @param class-string<T> $className
-     * @return ClassBlueprint
+     * @return ClassBlueprint<T>
      * @throws \ReflectionException
      */
     public function extract(string $className): ClassBlueprint
     {
-        return $this->memoryCache[$className] ??= $this->doExtract($className);
+        if (isset($this->memoryCache[$className])) {
+            /** @var ClassBlueprint<T> $cached */
+            $cached = $this->memoryCache[$className];
+            return $cached;
+        }
+
+        $blueprint = $this->doExtract($className);
+        $this->memoryCache[$className] = $blueprint;
+
+        return $blueprint;
     }
 
     /**
-     * @param class-string $className
-     * @return ClassBlueprint
+     * @template T of object
+     * @param class-string<T> $className
+     * @return ClassBlueprint<T>
      * @throws \ReflectionException
      */
     private function doExtract(string $className): ClassBlueprint
@@ -88,7 +98,7 @@ final class ReflectionExtractor
      *
      * @param ReflectionClass<object> $refClass
      *
-     * @return list<string>
+     * @return list<non-empty-string>
      */
     private function collectSourceFiles(ReflectionClass $refClass): array
     {

@@ -7,6 +7,9 @@ use Jentry\Hydrator\Metadata\ReflectionExtractor;
 use Jentry\Hydrator\Compiler\{FileCache, ClosureCompiler};
 use Jentry\Hydrator\Exception\HydrationException;
 
+/**
+ * @phpstan-import-type CompiledEntry from FileCache
+ */
 final class Hydrator implements HydratorInterface
 {
     /**
@@ -86,7 +89,7 @@ final class Hydrator implements HydratorInterface
 
     /**
      * @param class-string $className
-     * @return array{hydrator: \Closure, patcher: \Closure, extractor: \Closure, compiled_at: int, sources: list<string>}
+     * @return CompiledEntry
      * @throws HydrationException
      */
     private function getCompiledEntry(string $className): array
@@ -96,7 +99,7 @@ final class Hydrator implements HydratorInterface
                 $className,
                 fn(): string => $this->compiler->compile($this->extractor->extract($className)),
             );
-        } catch (\ReflectionException $e) {
+        } catch (\Throwable $e) {
             throw new HydrationException(['get compile entry error' => $e->getMessage()], $e);
         }
     }

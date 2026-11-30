@@ -15,6 +15,9 @@ final class ClosureCompiler
         private readonly ClosureCodeExtractor $closureExtractor = new ClosureCodeExtractor(),
     ) {}
 
+    /**
+     * @param ClassBlueprint<object> $blueprint
+     */
     public function compile(ClassBlueprint $blueprint): string
     {
         $className = '\\' . ltrim($blueprint->className, '\\');
@@ -114,7 +117,7 @@ final class ClosureCompiler
 
         $pipelineExpr = '$raw';
         if ($prop->pipeline !== null) {
-            $inlinedClosure = $this->closureExtractor->extract($prop->pipeline);
+            $inlinedClosure = $this->closureExtractor->extract($prop->pipeline, 'pipeline');
             $pipelineExpr = "(\$raw |> {$inlinedClosure})";
         }
 
@@ -169,7 +172,7 @@ final class ClosureCompiler
 
         $pipelineExpr = '$raw';
         if ($prop->pipeline !== null) {
-            $inlinedClosure = $this->closureExtractor->extract($prop->pipeline);
+            $inlinedClosure = $this->closureExtractor->extract($prop->pipeline, 'pipeline');
             $pipelineExpr = "(\$raw |> {$inlinedClosure})";
         }
 
@@ -219,7 +222,7 @@ final class ClosureCompiler
         $propAccess = "\$dto->{$prop->name}";
 
         if ($prop->normalize !== null) {
-            $inlinedClosure = $this->closureExtractor->extract($prop->normalize);
+            $inlinedClosure = $this->closureExtractor->extract($prop->normalize, 'normalize');
             $expr = $prop->allowsNull
                 ? "({$propAccess} !== null ? ({$propAccess} |> {$inlinedClosure}) : null)"
                 : "({$propAccess} |> {$inlinedClosure})";
