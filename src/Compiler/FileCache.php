@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Jentry\Hydrator\Compiler;
 
 use Closure;
+use Jentry\Hydrator\Hydrator;
 use RuntimeException;
 use Throwable;
 
@@ -11,9 +12,9 @@ use Throwable;
  * @phpstan-type CompiledEntry array{
  *     compiled_at: int,
  *     sources: list<string>,
- *     hydrator: Closure,
- *     patcher: Closure,
- *     extractor: Closure
+ *     hydrator: Closure(array<string, mixed>, Hydrator): object,
+ *     patcher: Closure(object, array<string, mixed>, Hydrator): object,
+ *     extractor: Closure(object, Hydrator): array<string, mixed>
  * }
  */
 final class FileCache
@@ -52,6 +53,10 @@ final class FileCache
                 throw new RuntimeException("Cannot create cache directory: {$this->cacheDir}");
             }
         }
+
+        if (!is_writable($this->cacheDir)) {
+            throw new RuntimeException("Cache directory is not writable: {$this->cacheDir}");
+        }
     }
 
     /**
@@ -62,7 +67,7 @@ final class FileCache
      */
     public function getOrCompile(string $className, Closure $codeGenerator): array
     {
-        $normalizedClass = ltrim($className, '\\');
+        $normalizedClass = strtolower(ltrim($className, '\\'));
 
         if (isset($this->loadedEntries[$normalizedClass])) {
             $entry = $this->loadedEntries[$normalizedClass];
@@ -74,6 +79,7 @@ final class FileCache
 
         $filePath = $this->getFilePath($normalizedClass);
 
+        clearstatcache(true, $filePath);
         if (is_file($filePath)) {
             try {
                 $entry = $this->loadEntry($filePath);
@@ -125,18 +131,25 @@ final class FileCache
 
         $sources = [];
         foreach ($entry['sources'] as $source) {
-            if (!is_string($source)) {
+            if (!is_string($source) || trim($source) === '') {
                 return null;
             }
             $sources[] = $source;
         }
 
+        /** @var Closure(array<string, mixed>, Hydrator): object $hydrator */
+        $hydrator = $entry['hydrator'];
+        /** @var Closure(object, array<string, mixed>, Hydrator): object $patcher */
+        $patcher = $entry['patcher'];
+        /** @var Closure(object, Hydrator): array<string, mixed> $extractor */
+        $extractor = $entry['extractor'];
+
         return [
             'compiled_at' => $entry['compiled_at'],
             'sources' => $sources,
-            'hydrator' => $entry['hydrator'],
-            'patcher' => $entry['patcher'],
-            'extractor' => $entry['extractor'],
+            'hydrator' => $hydrator,
+            'patcher' => $patcher,
+            'extractor' => $extractor,
         ];
     }
 
@@ -173,13 +186,13 @@ final class FileCache
         $pos = strrpos($className, '\\');
         $shortName = $pos === false ? $className : substr($className, $pos + 1);
         $safePrefix = preg_replace('/[^A-Za-z0-9_]/', '_', $shortName) ?? 'class';
-        $safePrefix = substr(trim($safePrefix, '_'), 0, 64);
+        $safePrefix = strtolower(substr(trim($safePrefix, '_'), 0, 64));
 
         if ($safePrefix === '') {
             $safePrefix = 'class';
         }
 
-        $hash = hash('xxh3', self::CACHE_VERSION . ':' . $className);
+        $hash = hash('xxh3', self::CACHE_VERSION . ':' . PHP_VERSION_ID . ':' . strtolower($className));
 
         return "{$this->cacheDir}/{$safePrefix}_{$hash}.php";
     }
@@ -194,7 +207,8 @@ final class FileCache
     {
         $tmpFile = $filePath . '.tmp_' . bin2hex(random_bytes(8));
 
-        if (@file_put_contents($tmpFile, $code) === false) {
+        $written = @file_put_contents($tmpFile, $code);
+        if ($written === false || $written !== strlen($code)) {
             @unlink($tmpFile);
             throw new RuntimeException("Failed to write cache file: {$tmpFile}");
         }

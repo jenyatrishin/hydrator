@@ -4,13 +4,12 @@ declare(strict_types=1);
 namespace Jentry\Hydrator\Metadata;
 
 use BackedEnum;
-use DateTimeImmutable;
 use DateTimeInterface;
-use Jentry\Hydrator\Exception\HydrationException;
+use InvalidArgumentException;
 
 final readonly class TypeCandidate
 {
-    protected const array BUILD_IN_TYPES = [
+    private const array BUILTIN_TYPES = [
         'int',
         'float',
         'bool',
@@ -24,19 +23,35 @@ final readonly class TypeCandidate
         'false',
         'true',
         'void',
-        'never'
+        'never',
     ];
 
     /**
      * @param string $name
      * @param bool $isBuiltin
+     *
+     * @throws InvalidArgumentException
      */
     public function __construct(
         public string $name,
         public bool $isBuiltin,
     ) {
-        if (in_array($name, self::BUILD_IN_TYPES) && !$this->isBuiltin) {
-            throw new HydrationException(['Type candidate init error' => "Type candidate '$name' is not built in"]);
+        if (trim($name) === '') {
+            throw new InvalidArgumentException('TypeCandidate::$name cannot be empty.');
+        }
+
+        $isKnownBuiltin = in_array(strtolower($name), self::BUILTIN_TYPES, true);
+
+        if ($isKnownBuiltin && !$this->isBuiltin) {
+            throw new InvalidArgumentException(
+                sprintf('TypeCandidate "%s" is a built-in type and must have $isBuiltin = true.', $name),
+            );
+        }
+
+        if (!$isKnownBuiltin && $this->isBuiltin) {
+            throw new InvalidArgumentException(
+                sprintf('TypeCandidate "%s" is not a built-in type and must have $isBuiltin = false.', $name),
+            );
         }
     }
 
@@ -63,6 +78,7 @@ final readonly class TypeCandidate
     {
         return !$this->isBuiltin
             && !$this->isEnum()
+            && !enum_exists($this->name)
             && !$this->isDateTime()
             && class_exists($this->name);
     }

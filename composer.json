@@ -18,8 +18,8 @@
       }
     },
     "scripts": {
-        "test": "phpunit",
-        "stan": "phpstan analyse",
+        "test": "phpunit tests/",
+        "stan": "phpstan ",
         "check": [
             "@stan",
             "@test"

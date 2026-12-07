@@ -4,12 +4,16 @@ declare(strict_types=1);
 namespace Jentry\Hydrator\Metadata;
 
 use InvalidArgumentException;
+use ReflectionClass;
 
 /**
  * @template-covariant T of object
  */
 final readonly class ClassBlueprint
 {
+    /** @var class-string<T> */
+    public string $className;
+
     /**
      * @param class-string<T> $className
      * @param array<string, PropertyBlueprint> $properties
@@ -18,18 +22,40 @@ final readonly class ClassBlueprint
      * @throws InvalidArgumentException
      */
     public function __construct(
-        public string $className,
+        string $className,
         public array $properties,
         public array $sourceFiles = [],
     ) {
-        if (!class_exists($this->className) || enum_exists($this->className)) {
+        $normalizedClassName = ltrim($className, '\\');
+
+        if (!class_exists($normalizedClassName) || enum_exists($normalizedClassName)) {
             throw new InvalidArgumentException(
-                sprintf('ClassBlueprint::$className "%s" must be an existing class name.', $this->className),
+                sprintf('ClassBlueprint::$className "%s" must be an existing class name.', $className),
             );
         }
 
+        if ((new ReflectionClass($normalizedClassName))->isAbstract()) {
+            throw new InvalidArgumentException(
+                sprintf('ClassBlueprint::$className "%s" cannot be an abstract class.', $normalizedClassName),
+            );
+        }
+
+        /** @var class-string<T> $normalizedClassName */
+        $this->className = $normalizedClassName;
+
         $extractKeys = [];
-        foreach ($this->properties as $property) {
+        foreach ($this->properties as $key => $property) {
+            if ($key !== $property->name) {
+                throw new InvalidArgumentException(
+                    sprintf(
+                        'ClassBlueprint::$properties key "%s" must match PropertyBlueprint::$name "%s" in %s.',
+                        $key,
+                        $property->name,
+                        $this->className,
+                    ),
+                );
+            }
+
             if ($property->ignoreExtract) {
                 continue;
             }
@@ -49,7 +75,13 @@ final readonly class ClassBlueprint
             $extractKeys[$property->sourceKey] = $property->name;
         }
 
-        foreach ($this->sourceFiles as $sourceFile) {
+        $expectedIndex = 0;
+        foreach ($this->sourceFiles as $index => $sourceFile) {
+            if ($index !== $expectedIndex) {
+                throw new InvalidArgumentException('ClassBlueprint::$sourceFiles must be a list of file paths.');
+            }
+            $expectedIndex++;
+
             if (trim($sourceFile) === '') {
                 throw new InvalidArgumentException('ClassBlueprint::$sourceFiles cannot contain empty paths.');
             }

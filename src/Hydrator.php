@@ -3,33 +3,34 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator;
 
-use Jentry\Hydrator\Metadata\ReflectionExtractor;
-use Jentry\Hydrator\Compiler\{FileCache, ClosureCompiler};
+use Jentry\Hydrator\Compiler\ClosureCompiler;
+use Jentry\Hydrator\Compiler\FileCache;
+use Jentry\Hydrator\Exception\CompilationException;
 use Jentry\Hydrator\Exception\HydrationException;
+use Jentry\Hydrator\Metadata\ReflectionExtractor;
+use JsonException;
+use RuntimeException;
+use Throwable;
 
 /**
  * @phpstan-import-type CompiledEntry from FileCache
  */
-final class Hydrator implements HydratorInterface
+final readonly class Hydrator implements HydratorInterface
 {
-    /**
-     * @var FileCache
-     */
-    private readonly FileCache $cache;
+    private FileCache $cache;
 
     /**
-     * @param HydratorConfig $hydratorConfig
-     * @param ReflectionExtractor $extractor
-     * @param ClosureCompiler $compiler
+     * @throws RuntimeException
      */
     public function __construct(
-        private readonly HydratorConfig $hydratorConfig,
-        private readonly ReflectionExtractor $extractor = new ReflectionExtractor(),
-        private readonly ClosureCompiler $compiler = new ClosureCompiler()
+        HydratorConfig $hydratorConfig,
+        private ReflectionExtractor $extractor = new ReflectionExtractor(),
+        private ClosureCompiler $compiler = new ClosureCompiler(),
+        ?FileCache $cache = null,
     ) {
-        $this->cache = new FileCache(
-            $this->hydratorConfig->cacheDir,
-            HydratorMode::shouldReload($this->hydratorConfig->mode)
+        $this->cache = $cache ?? new FileCache(
+            $hydratorConfig->cacheDir,
+            HydratorMode::shouldReload($hydratorConfig->mode),
         );
     }
 
@@ -38,12 +39,23 @@ final class Hydrator implements HydratorInterface
      * @param array<string, mixed> $data
      * @param class-string<T> $className
      * @return T
+     * @throws CompilationException
      * @throws HydrationException
      */
     public function hydrate(array $data, string $className): object
     {
         $entry = $this->getCompiledEntry($className);
-        return ($entry['hydrator'])($data, $this); // @phpstan-ignore-line
+
+        try {
+            /** @var T $result */
+            $result = ($entry['hydrator'])($data, $this);
+
+            return $result;
+        } catch (HydrationException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            throw new HydrationException(['hydrate' => $e->getMessage()], $e);
+        }
     }
 
     /**
@@ -51,46 +63,81 @@ final class Hydrator implements HydratorInterface
      * @param T $dto
      * @param array<string, mixed> $changes
      * @return T
+     * @throws CompilationException
      * @throws HydrationException
      */
     public function patch(object $dto, array $changes): object
     {
         $entry = $this->getCompiledEntry($dto::class);
-        return ($entry['patcher'])($dto, $changes, $this);// @phpstan-ignore-line
+
+        try {
+            /** @var T $result */
+            $result = ($entry['patcher'])($dto, $changes, $this);
+
+            return $result;
+        } catch (HydrationException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            throw new HydrationException(['patch' => $e->getMessage()], $e);
+        }
     }
 
     /**
-     * Convert dto to array
+     * Convert DTO to an associative array.
      *
-     * @template T of object
-     * @param T $dto
+     * @param object $dto
      * @return array<string, mixed>
+     * @throws CompilationException
      * @throws HydrationException
      */
     public function extract(object $dto): array
     {
         $entry = $this->getCompiledEntry($dto::class);
-        return ($entry['extractor'])($dto, $this);// @phpstan-ignore-line
+
+        try {
+            return ($entry['extractor'])($dto, $this);
+        } catch (HydrationException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            throw new HydrationException(['extract' => $e->getMessage()], $e);
+        }
     }
 
     /**
-     * Serialization dto to json string
+     * Serialize DTO to a JSON string.
      *
-     * @template T of object
-     * @param T $dto
+     * @param object $dto
      * @param int $flags
      * @return string
+     * @throws CompilationException
      * @throws HydrationException
+     * @throws JsonException
      */
     public function toJson(object $dto, int $flags = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE): string
     {
-        return json_encode($this->extract($dto), $flags);// @phpstan-ignore-line
+        $json = json_encode($this->extract($dto), $flags | JSON_THROW_ON_ERROR);
+        if ($json === false) { // @phpstan-ignore-line
+            throw new JsonException(json_last_error_msg(), json_last_error());
+        }
+
+        return $json;
+    }
+
+    /**
+     * Pre-compile and cache closures for a DTO class.
+     *
+     * @param class-string $className
+     * @throws CompilationException
+     */
+    public function warmup(string $className): void
+    {
+        $this->getCompiledEntry($className);
     }
 
     /**
      * @param class-string $className
      * @return CompiledEntry
-     * @throws HydrationException
+     * @throws CompilationException
      */
     private function getCompiledEntry(string $className): array
     {
@@ -99,8 +146,8 @@ final class Hydrator implements HydratorInterface
                 $className,
                 fn(): string => $this->compiler->compile($this->extractor->extract($className)),
             );
-        } catch (\Throwable $e) {
-            throw new HydrationException(['get compile entry error' => $e->getMessage()], $e);
+        } catch (Throwable $e) {
+            throw new CompilationException($className, $e->getMessage(), $e);
         }
     }
 }

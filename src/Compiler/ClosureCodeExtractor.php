@@ -5,7 +5,9 @@ namespace Jentry\Hydrator\Compiler;
 
 use Closure;
 use PhpToken;
+use ReflectionClass;
 use ReflectionFunction;
+use ReflectionNamedType;
 use RuntimeException;
 
 /**
@@ -18,7 +20,18 @@ use RuntimeException;
  * @phpstan-type ClosureCandidate array{
  *     argName: string|null,
  *     isStatic: bool,
- *     tokens: array<PhpToken>
+ *     startIndex: int,
+ *     tokens: list<PhpToken>
+ * }
+ * @phpstan-type SignatureState array{
+ *     kind: 'function'|'fn',
+ *     parenDepth: int,
+ *     bracketDepth: int,
+ *     braceDepth: int,
+ *     seenParams: bool,
+ *     inDefaultValue: bool,
+ *     inUseClause: bool,
+ *     inReturnType: bool
  * }
  */
 final class ClosureCodeExtractor
@@ -40,6 +53,12 @@ final class ClosureCodeExtractor
         'never' => true,
     ];
 
+    private const array LITERAL_CONSTANTS = [
+        'true' => true,
+        'false' => true,
+        'null' => true,
+    ];
+
     private const array RELATIVE_CLASS_KEYWORDS = [
         'self' => true,
         'parent' => true,
@@ -47,9 +66,9 @@ final class ClosureCodeExtractor
     ];
 
     /**
-     * @var array<string, list<string>>
+     * @var array<string, array{mtime: int, size: int, tokens: array<int, PhpToken>}>
      */
-    private array $fileLinesCache = [];
+    private array $fileTokensCache = [];
 
     /**
      * @throws RuntimeException
@@ -76,6 +95,11 @@ final class ClosureCodeExtractor
             );
         }
 
+        $params = $ref->getParameters();
+        if (isset($params[0]) && $params[0]->isPassedByReference()) {
+            throw new RuntimeException('Closures with a pass-by-reference first parameter cannot be extracted for AOT compilation.');
+        }
+
         if (!$ref->isAnonymous()) {
             return $this->extractFirstClassCallable($ref);
         }
@@ -88,10 +112,9 @@ final class ClosureCodeExtractor
             throw new RuntimeException('Cannot extract closure from internal or evaled code.');
         }
 
-        $lines = $this->readFileLines($fileName);
-        $chunk = implode('', array_slice($lines, $startLine - 1, $endLine - $startLine + 1));
+        $fileTokens = $this->readFileTokens($fileName);
 
-        $candidates = $this->findClosureCandidates($chunk);
+        $candidates = $this->findClosureCandidates($fileTokens, $startLine, $endLine);
         $selected = $this->selectCandidate($candidates, $namedArgument, $fileName, $startLine);
 
         if (!$selected['isStatic']) {
@@ -100,8 +123,9 @@ final class ClosureCodeExtractor
             );
         }
 
-        $importContext = $this->parseImportContext($lines, $startLine);
-        $rewritten = $this->rewriteClosureTokens($selected['tokens'], $importContext, $fileName, $startLine);
+        $importContext = $this->parseImportContext($fileTokens, $selected['startIndex']);
+        $typedParamClasses = $this->extractTypedParamClasses($ref);
+        $rewritten = $this->rewriteClosureTokens($selected['tokens'], $importContext, $typedParamClasses, $fileName, $startLine);
 
         return '(' . trim($rewritten) . ')';
     }
@@ -113,6 +137,10 @@ final class ClosureCodeExtractor
     {
         $calledClass = $ref->getClosureCalledClass();
         if ($calledClass !== null) {
+            if ($calledClass->isAnonymous()) {
+                throw new RuntimeException('Cannot extract first-class callable from an anonymous class for AOT compilation.');
+            }
+
             $rawName = $ref->getShortName();
             $pos = strrpos($rawName, '::');
             $methodName = $pos === false ? $rawName : substr($rawName, $pos + 2);
@@ -142,34 +170,58 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @return list<string>
+     * @return array<int, PhpToken>
      * @throws RuntimeException
      */
-    private function readFileLines(string $fileName): array
+    private function readFileTokens(string $fileName): array
     {
-        if (isset($this->fileLinesCache[$fileName])) {
-            return $this->fileLinesCache[$fileName];
+        clearstatcache(true, $fileName);
+        $mtime = @filemtime($fileName);
+        $size = @filesize($fileName);
+
+        if (
+            $mtime !== false
+            && $size !== false
+            && isset($this->fileTokensCache[$fileName])
+            && $this->fileTokensCache[$fileName]['mtime'] === $mtime
+            && $this->fileTokensCache[$fileName]['size'] === $size
+        ) {
+            return $this->fileTokensCache[$fileName]['tokens'];
         }
 
-        $lines = @file($fileName);
-        if ($lines === false) {
+        $source = @file_get_contents($fileName);
+        if ($source === false) {
             throw new RuntimeException("Cannot read file {$fileName}");
         }
 
-        return $this->fileLinesCache[$fileName] = $lines;
+        /** @var array<int, PhpToken> $tokens */
+        $tokens = PhpToken::tokenize($source);
+        if ($mtime !== false && $size !== false) {
+            $this->fileTokensCache[$fileName] = [
+                'mtime' => $mtime,
+                'size' => $size,
+                'tokens' => $tokens,
+            ];
+        }
+
+        return $tokens;
     }
 
     /**
-     * @return array<ClosureCandidate>
+     * @param array<int, PhpToken> $tokens
+     * @return list<ClosureCandidate>
      */
-    private function findClosureCandidates(string $snippet): array
+    private function findClosureCandidates(array $tokens, int $startLine, int $endLine): array
     {
-        $tokens = PhpToken::tokenize('<?php ' . $snippet);
         $count = count($tokens);
         $candidates = [];
 
-        for ($i = 1; $i < $count; $i++) {
+        for ($i = 0; $i < $count; $i++) {
             $token = $tokens[$i];
+
+            if ($token->line > $startLine) {
+                break;
+            }
 
             $isStatic = false;
             $startIndex = $i;
@@ -182,7 +234,16 @@ final class ClosureCodeExtractor
                 }
                 $isStatic = true;
                 $keywordIndex = $nextIndex;
-            } elseif (!$token->is(T_FUNCTION)) {
+            } elseif ($token->is(T_FUNCTION)) {
+                $prevIndex = $this->findPrevSignificantIndex($tokens, $i - 1);
+                if ($prevIndex !== null && $tokens[$prevIndex]->is(T_STATIC)) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+
+            if ($tokens[$startIndex]->line !== $startLine && $tokens[$keywordIndex]->line !== $startLine) {
                 continue;
             }
 
@@ -195,24 +256,23 @@ final class ClosureCodeExtractor
             }
 
             $endIndex = $this->findFunctionEndIndex($tokens, $keywordIndex);
-            if ($endIndex === null) {
+            if ($endIndex === null || $tokens[$endIndex]->line !== $endLine) {
                 continue;
             }
 
             $candidates[] = [
                 'argName' => $this->detectNamedArgument($tokens, $startIndex),
                 'isStatic' => $isStatic,
-                'tokens' => array_slice($tokens, $startIndex, $endIndex - $startIndex + 1),
+                'startIndex' => $startIndex,
+                'tokens' => array_values(array_slice($tokens, $startIndex, $endIndex - $startIndex + 1)), // @phpstan-ignore-line
             ];
-
-            $i = $endIndex;
         }
 
         return $candidates;
     }
 
     /**
-     * @param array<ClosureCandidate> $candidates
+     * @param list<ClosureCandidate> $candidates
      * @return ClosureCandidate
      * @throws RuntimeException
      */
@@ -265,17 +325,42 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @param array<PhpToken> $tokens
+     * @param array<int, PhpToken> $tokens
      */
     private function detectNamedArgument(array $tokens, int $closureStartIndex): ?string
     {
-        $colonIndex = $this->findPrevSignificantIndex($tokens, $closureStartIndex - 1);
-        if ($colonIndex === null || $tokens[$colonIndex]->text !== ':') {
+        $idx = $this->findPrevSignificantIndex($tokens, $closureStartIndex - 1);
+
+        // Skip attributes attached directly to the closure: #[Attr(...)] static function (...)
+        while ($idx !== null && $tokens[$idx]->text === ']') {
+            $attrStart = $this->findMatchingAttributeStart($tokens, $idx);
+            if ($attrStart === null) {
+                break;
+            }
+            $idx = $this->findPrevSignificantIndex($tokens, $attrStart - 1);
+        }
+
+        // Skip grouping parentheses immediately after named argument colon: pipeline: (static function ...)
+        while ($idx !== null && $tokens[$idx]->text === '(') {
+            $beforeParen = $this->findPrevSignificantIndex($tokens, $idx - 1);
+            if ($beforeParen === null || ($tokens[$beforeParen]->text !== ':' && $tokens[$beforeParen]->text !== '(')) {
+                return null;
+            }
+            $idx = $beforeParen;
+        }
+
+        if ($idx === null || $tokens[$idx]->text !== ':') {
             return null;
         }
 
-        $nameIndex = $this->findPrevSignificantIndex($tokens, $colonIndex - 1);
+        $nameIndex = $this->findPrevSignificantIndex($tokens, $idx - 1);
         if ($nameIndex === null || !$tokens[$nameIndex]->is(T_STRING)) {
+            return null;
+        }
+
+        // A named argument must follow '(' or ',' in an argument list (not '?' in a ternary expression)
+        $beforeName = $this->findPrevSignificantIndex($tokens, $nameIndex - 1);
+        if ($beforeName === null || ($tokens[$beforeName]->text !== '(' && $tokens[$beforeName]->text !== ',')) {
             return null;
         }
 
@@ -283,7 +368,32 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @param array<PhpToken> $tokens
+     * @param array<int, PhpToken> $tokens
+     */
+    private function findMatchingAttributeStart(array $tokens, int $closingBracketIndex): ?int
+    {
+        $depth = 0;
+        for ($i = $closingBracketIndex; $i >= 0; $i--) {
+            if ($tokens[$i]->text === ']') {
+                $depth++;
+            } elseif ($tokens[$i]->is(T_ATTRIBUTE)) {
+                $depth--;
+                if ($depth === 0) {
+                    return $i;
+                }
+            } elseif ($tokens[$i]->text === '[') {
+                $depth--;
+                if ($depth === 0) {
+                    return null;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<int, PhpToken> $tokens
      */
     private function findFunctionEndIndex(array $tokens, int $keywordIndex): ?int
     {
@@ -323,14 +433,12 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @param list<string> $lines
+     * @param array<int, PhpToken> $tokens
      * @return FileImportContext
      */
-    private function parseImportContext(array $lines, int $upToLine): array
+    private function parseImportContext(array $tokens, int $upToTokenIndex): array
     {
-        $prefix = implode('', array_slice($lines, 0, max(0, $upToLine - 1)));
-        $tokens = PhpToken::tokenize($prefix);
-        $count = count($tokens);
+        $limit = min($upToTokenIndex, count($tokens));
 
         $namespace = '';
         $classes = [];
@@ -339,30 +447,57 @@ final class ClosureCodeExtractor
 
         $braceDepth = 0;
         $classLikeDepths = [];
+        $namespaceDepth = null;
         $pendingClassLike = false;
+        $pendingClassParenDepth = 0;
+        $pendingNamespaceBrace = false;
 
-        for ($i = 0; $i < $count; $i++) {
+        for ($i = 0; $i < $limit; $i++) {
             $token = $tokens[$i];
 
             if ($token->is([T_CLASS, T_INTERFACE, T_TRAIT, T_ENUM])) {
                 $prev = $this->findPrevSignificantIndex($tokens, $i - 1);
-                if ($prev === null || !$tokens[$prev]->is(T_DOUBLE_COLON)) {
+                if (
+                    $prev === null
+                    || !$tokens[$prev]->is([T_DOUBLE_COLON, T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_FUNCTION, T_CONST])
+                ) {
                     $pendingClassLike = true;
+                    $pendingClassParenDepth = 0;
                 }
                 continue;
             }
 
+            if ($pendingClassLike) {
+                if ($token->text === '(') {
+                    $pendingClassParenDepth++;
+                } elseif ($token->text === ')' && $pendingClassParenDepth > 0) {
+                    $pendingClassParenDepth--;
+                } elseif ($token->text === ';' && $pendingClassParenDepth === 0) {
+                    $pendingClassLike = false;
+                }
+            }
+
             if ($token->is(['{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])) {
                 $braceDepth++;
-                if ($pendingClassLike) {
+                if ($pendingClassLike && $pendingClassParenDepth === 0) {
                     $classLikeDepths[$braceDepth] = true;
                     $pendingClassLike = false;
+                } elseif ($pendingNamespaceBrace) {
+                    $namespaceDepth = $braceDepth;
+                    $pendingNamespaceBrace = false;
                 }
                 continue;
             }
 
             if ($token->text === '}') {
                 unset($classLikeDepths[$braceDepth]);
+                if ($namespaceDepth === $braceDepth) {
+                    $namespaceDepth = null;
+                    $namespace = '';
+                    $classes = [];
+                    $functions = [];
+                    $consts = [];
+                }
                 if ($braceDepth > 0) {
                     $braceDepth--;
                 }
@@ -375,28 +510,31 @@ final class ClosureCodeExtractor
 
             if ($token->is(T_NAMESPACE)) {
                 $next = $this->findNextSignificantIndex($tokens, $i + 1);
-                if ($next !== null && $tokens[$next]->is([T_STRING, T_NAME_QUALIFIED])) {
+                if ($next !== null && $next < $limit && $tokens[$next]->is([T_STRING, T_NAME_QUALIFIED])) {
                     $namespace = ltrim($tokens[$next]->text, '\\');
                     $classes = [];
                     $functions = [];
                     $consts = [];
+                    $afterName = $this->findNextSignificantIndex($tokens, $next + 1);
+                    $pendingNamespaceBrace = $afterName !== null && $afterName < $limit && $tokens[$afterName]->text === '{';
                     $i = $next;
-                } elseif ($next !== null && $tokens[$next]->text === '{') {
+                } elseif ($next !== null && $next < $limit && $tokens[$next]->text === '{') {
                     $namespace = '';
                     $classes = [];
                     $functions = [];
                     $consts = [];
+                    $pendingNamespaceBrace = true;
                 }
                 continue;
             }
 
             if ($token->is(T_USE)) {
                 $next = $this->findNextSignificantIndex($tokens, $i + 1);
-                if ($next === null || $tokens[$next]->text === '(') {
+                if ($next === null || $next >= $limit || $tokens[$next]->text === '(') {
                     continue;
                 }
 
-                $endIdx = $this->parseUseStatement($tokens, $next, $classes, $functions, $consts);
+                $endIdx = $this->parseUseStatement($tokens, $next, $limit, $classes, $functions, $consts);
                 $i = $endIdx;
             }
         }
@@ -410,7 +548,7 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @param array<PhpToken> $tokens
+     * @param array<int, PhpToken> $tokens
      * @param array<string, string> $classes
      * @param array<string, string> $functions
      * @param array<string, string> $consts
@@ -418,26 +556,26 @@ final class ClosureCodeExtractor
     private function parseUseStatement(
         array $tokens,
         int $startIndex,
+        int $limit,
         array &$classes,
         array &$functions,
         array &$consts,
     ): int {
-        $count = count($tokens);
         $idx = $startIndex;
         $baseKind = 'class';
 
         if ($tokens[$idx]->is(T_FUNCTION)) {
             $baseKind = 'function';
             $nextIdx = $this->findNextSignificantIndex($tokens, $idx + 1);
-            if ($nextIdx === null) {
-                return $count - 1;
+            if ($nextIdx === null || $nextIdx >= $limit) {
+                return $limit - 1;
             }
             $idx = $nextIdx;
         } elseif ($tokens[$idx]->is(T_CONST)) {
             $baseKind = 'const';
             $nextIdx = $this->findNextSignificantIndex($tokens, $idx + 1);
-            if ($nextIdx === null) {
-                return $count - 1;
+            if ($nextIdx === null || $nextIdx >= $limit) {
+                return $limit - 1;
             }
             $idx = $nextIdx;
         }
@@ -449,7 +587,7 @@ final class ClosureCodeExtractor
         $currentAlias = null;
         $expectAlias = false;
 
-        for (; $idx < $count; $idx++) {
+        for (; $idx < $limit; $idx++) {
             $token = $tokens[$idx];
 
             if ($token->isIgnorable()) {
@@ -512,7 +650,7 @@ final class ClosureCodeExtractor
             $currentName .= $token->text;
         }
 
-        return $count - 1;
+        return $limit - 1;
     }
 
     /**
@@ -538,24 +676,23 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @param array<PhpToken> $tokens
+     * @param list<PhpToken> $tokens
      * @param FileImportContext $context
+     * @param array<string, ReflectionClass<object>> $typedParamClasses
      * @throws RuntimeException
      */
     private function rewriteClosureTokens(
         array $tokens,
         array $context,
+        array $typedParamClasses,
         string $fileName,
         int $startLine,
     ): string {
         $count = count($tokens);
         $result = '';
 
-        $inSignature = true;
-        $sigParenDepth = 0;
-        $seenParams = false;
-        $inDefaultValue = false;
-        $inReturnType = false;
+        /** @var list<SignatureState> $sigStack */
+        $sigStack = [];
         $inCatch = false;
         $catchParenDepth = 0;
 
@@ -568,28 +705,81 @@ final class ClosureCodeExtractor
                 );
             }
 
-            if ($inSignature) {
-                if ($token->text === '(') {
-                    $sigParenDepth++;
-                    $seenParams = true;
+            $prevIdx = $this->findPrevSignificantIndex($tokens, $i - 1);
+            $nextIdx = $this->findNextSignificantIndex($tokens, $i + 1);
+            $prevToken = $prevIdx !== null ? $tokens[$prevIdx] : null;
+            $nextToken = $nextIdx !== null ? $tokens[$nextIdx] : null;
+
+            $isMemberAccess = $prevToken?->is([T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_CONST, T_FUNCTION, T_GOTO]) === true;
+
+            if (!$isMemberAccess && ($token->is(T_FUNCTION) || $token->is(T_FN))) {
+                $sigStack[] = [
+                    'kind' => $token->is(T_FN) ? 'fn' : 'function',
+                    'parenDepth' => 0,
+                    'bracketDepth' => 0,
+                    'braceDepth' => 0,
+                    'seenParams' => false,
+                    'inDefaultValue' => false,
+                    'inUseClause' => false,
+                    'inReturnType' => false,
+                ];
+            } elseif ($sigStack !== []) {
+                $topIdx = array_key_last($sigStack);
+                $sig = &$sigStack[$topIdx];
+
+                if ($sig['inUseClause']) {
+                    if ($token->text === '(') {
+                        $sig['parenDepth']++;
+                    } elseif ($token->text === ')') {
+                        if ($sig['parenDepth'] > 0) {
+                            $sig['parenDepth']--;
+                        }
+                        if ($sig['parenDepth'] === 0) {
+                            $sig['inUseClause'] = false;
+                        }
+                    }
+                } elseif ($token->text === '(') {
+                    $sig['parenDepth']++;
+                    $sig['seenParams'] = true;
                 } elseif ($token->text === ')') {
-                    if ($sigParenDepth > 0) {
-                        $sigParenDepth--;
+                    if ($sig['parenDepth'] > 0) {
+                        $sig['parenDepth']--;
                     }
-                    if ($sigParenDepth === 0) {
-                        $inDefaultValue = false;
+                    if ($sig['parenDepth'] === 0) {
+                        $sig['inDefaultValue'] = false;
                     }
-                } elseif ($sigParenDepth === 1 && $token->text === '=') {
-                    $inDefaultValue = true;
-                } elseif ($sigParenDepth === 1 && $token->text === ',') {
-                    $inDefaultValue = false;
-                } elseif ($seenParams && $sigParenDepth === 0 && $token->text === ':') {
-                    $inReturnType = true;
-                } elseif ($seenParams && $sigParenDepth === 0 && $token->text === '{') {
-                    $inSignature = false;
-                    $inReturnType = false;
+                } elseif ($token->text === '[' || $token->is(T_ATTRIBUTE)) {
+                    $sig['bracketDepth']++;
+                } elseif ($token->text === ']') {
+                    if ($sig['bracketDepth'] > 0) {
+                        $sig['bracketDepth']--;
+                    }
+                } elseif ($sig['parenDepth'] === 1 && $sig['bracketDepth'] === 0 && $sig['braceDepth'] === 0 && $token->text === '=') {
+                    $sig['inDefaultValue'] = true;
+                } elseif ($sig['parenDepth'] === 1 && $sig['bracketDepth'] === 0 && $sig['braceDepth'] === 0 && $token->text === ',') {
+                    $sig['inDefaultValue'] = false;
+                } elseif ($sig['seenParams'] && $sig['parenDepth'] === 0 && $token->is(T_USE)) {
+                    $sig['inUseClause'] = true;
+                } elseif ($sig['seenParams'] && $sig['parenDepth'] === 0 && $token->text === ':') {
+                    $sig['inReturnType'] = true;
+                } elseif ($sig['seenParams'] && $sig['parenDepth'] === 0 && $sig['kind'] === 'function' && $token->text === '{') {
+                    unset($sig);
+                    array_pop($sigStack);
+                } elseif ($sig['seenParams'] && $sig['parenDepth'] === 0 && $sig['kind'] === 'fn' && $token->is(T_DOUBLE_ARROW)) {
+                    unset($sig);
+                    array_pop($sigStack);
+                } elseif ($token->is(['{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])) {
+                    $sig['braceDepth']++;
+                } elseif ($token->text === '}' && $sig['braceDepth'] > 0) {
+                    $sig['braceDepth']--;
                 }
+                unset($sig);
             }
+
+            $activeSig = $sigStack !== [] ? $sigStack[array_key_last($sigStack)] : null;
+            $inSignature = $activeSig !== null;
+            $inDefaultValue = $activeSig !== null && $activeSig['inDefaultValue'];
+            $inReturnType = $activeSig !== null && $activeSig['inReturnType'];
 
             if (!$inSignature) {
                 if ($token->is(T_CATCH)) {
@@ -609,18 +799,17 @@ final class ClosureCodeExtractor
                 }
             }
 
-            $prevIdx = $this->findPrevSignificantIndex($tokens, $i - 1);
-            $nextIdx = $this->findNextSignificantIndex($tokens, $i + 1);
-            $prevToken = $prevIdx !== null ? $tokens[$prevIdx] : null;
-            $nextToken = $nextIdx !== null ? $tokens[$nextIdx] : null;
-
             $isClassTypePosition = (
-                ($inSignature && $sigParenDepth >= 1 && !$inDefaultValue)
+                (
+                    $activeSig !== null
+                    && $activeSig['parenDepth'] >= 1
+                    && $activeSig['bracketDepth'] === 0
+                    && !$activeSig['inDefaultValue']
+                    && !$activeSig['inUseClause']
+                )
                 || $inReturnType
                 || ($inCatch && $catchParenDepth === 1)
             );
-
-            $isMemberAccess = $prevToken?->is([T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_CONST, T_FUNCTION]) === true;
 
             $isRelativeKeyword = !$isMemberAccess
                 && ($token->is(T_STRING) || $token->is(T_STATIC))
@@ -642,43 +831,69 @@ final class ClosureCodeExtractor
                 }
             }
 
+            if ($token->is(T_VARIABLE) && $activeSig === null && !$isMemberAccess) {
+                if ($nextToken?->text === '=') {
+                    unset($typedParamClasses[$token->text]);
+                } else {
+                    $this->validateInstanceAccess($token->text, $typedParamClasses, $tokens, $nextIdx, $fileName, $startLine);
+                }
+            }
+
             if ($token->is(T_NAME_RELATIVE)) {
                 $relative = substr($token->text, 10);
                 $prefix = $context['namespace'] !== '' ? '\\' . $context['namespace'] . '\\' : '\\';
-                $result .= $prefix . $relative;
+                $resolved = $prefix . $relative;
+                $this->validateClassAccess($resolved, $tokens, $prevToken, $nextIdx, $fileName, $startLine);
+                $result .= $resolved;
+                continue;
+            }
+
+            if ($token->is(T_NAME_FULLY_QUALIFIED)) {
+                $this->validateClassAccess($token->text, $tokens, $prevToken, $nextIdx, $fileName, $startLine);
+                $result .= $token->text;
                 continue;
             }
 
             if ($token->is([T_STRING, T_NAME_QUALIFIED])) {
                 $lower = strtolower($token->text);
 
-                // Skip member/attribute/named-argument identifiers
+                // Skip member access and declarations
                 if ($isMemberAccess) {
                     $result .= $token->text;
                     continue;
                 }
 
-                // Class reference contexts: type hint, catch, new, instanceof, or Foo::...
+                // Skip named argument identifiers (foo(bar: 1)) and goto labels (label:)
+                $isNamedArgOrLabel = $nextToken?->text === ':'
+                    && ($prevToken === null || in_array($prevToken->text, ['(', ',', ';', '{', '}', ':'], true));
+                if ($isNamedArgOrLabel) {
+                    $result .= $token->text;
+                    continue;
+                }
+
+                // Class reference contexts: type hint, catch, attribute, new, instanceof, extends, implements, or Foo::...
                 $isClassContext = (
-                    $prevToken?->is([T_NEW, T_INSTANCEOF]) === true
+                    $prevToken?->is([T_NEW, T_INSTANCEOF, T_ATTRIBUTE, T_EXTENDS, T_IMPLEMENTS]) === true
                     || $nextToken?->is(T_DOUBLE_COLON) === true
-                    || ($isClassTypePosition && $nextToken?->text !== ':')
+                    || $isClassTypePosition
                 );
 
                 if ($isClassContext && !isset(self::BUILTIN_TYPES[$lower]) && !isset(self::RELATIVE_CLASS_KEYWORDS[$lower])) {
-                    $result .= $this->resolveClassName($token->text, $context);
+                    $resolved = $this->resolveClassName($token->text, $context);
+                    $this->validateClassAccess($resolved, $tokens, $prevToken, $nextIdx, $fileName, $startLine);
+                    $result .= $resolved;
                     continue;
                 }
 
                 // Standalone function call: foo(...) or Sub\foo(...)
-                if ($nextToken?->text === '(' && !$inSignature) {
+                if ($nextToken?->text === '(' && (!$inSignature || $inDefaultValue)) {
                     $result .= $this->resolveFunctionName($token->text, $context);
                     continue;
                 }
 
-                // Imported constant
-                if ($token->is(T_STRING) && $nextToken?->text !== ':' && isset($context['consts'][$token->text])) {
-                    $result .= '\\' . $context['consts'][$token->text];
+                // Constant reference (imported, current-namespace, or qualified)
+                if (($activeSig === null || $activeSig['inDefaultValue'] || $activeSig['bracketDepth'] > 0) && !isset(self::LITERAL_CONSTANTS[$lower])) {
+                    $result .= $this->resolveConstantName($token->text, $context);
                     continue;
                 }
             }
@@ -687,6 +902,157 @@ final class ClosureCodeExtractor
         }
 
         return $result;
+    }
+
+    /**
+     * @return array<string, ReflectionClass<object>>
+     */
+    private function extractTypedParamClasses(ReflectionFunction $ref): array
+    {
+        $map = [];
+        foreach ($ref->getParameters() as $param) {
+            $type = $param->getType();
+            if (!$type instanceof ReflectionNamedType || $type->isBuiltin()) {
+                continue;
+            }
+
+            $className = ltrim($type->getName(), '\\');
+            if (class_exists($className) || interface_exists($className)) {
+                $map['$' . $param->getName()] = new ReflectionClass($className);
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * Validate that static member access or `new` instantiation on $resolvedClassName is accessible from global scope.
+     *
+     * @param list<PhpToken> $tokens
+     * @throws RuntimeException
+     */
+    private function validateClassAccess(
+        string $resolvedClassName,
+        array $tokens,
+        ?PhpToken $prevToken,
+        ?int $nextIdx,
+        string $fileName,
+        int $startLine,
+    ): void {
+        $fqcn = ltrim($resolvedClassName, '\\');
+        if (!class_exists($fqcn) && !interface_exists($fqcn)) {
+            return;
+        }
+
+        $refClass = new ReflectionClass($fqcn);
+
+        if ($prevToken?->is(T_NEW) === true) {
+            $ctor = $refClass->getConstructor();
+            if ($ctor !== null && !$ctor->isPublic()) {
+                throw new RuntimeException(
+                    "Class {$fqcn} has a non-public constructor and cannot be instantiated inside AOT-compiled closures in {$fileName}:{$startLine}"
+                );
+            }
+            return;
+        }
+
+        if ($nextIdx === null || !$tokens[$nextIdx]->is(T_DOUBLE_COLON)) {
+            return;
+        }
+
+        $memberIdx = $this->findNextSignificantIndex($tokens, $nextIdx + 1);
+        if ($memberIdx === null) {
+            return;
+        }
+
+        $memberToken = $tokens[$memberIdx];
+
+        if ($memberToken->is(T_VARIABLE)) {
+            $propName = ltrim($memberToken->text, '$');
+            if ($refClass->hasProperty($propName) && !$refClass->getProperty($propName)->isPublic()) {
+                throw new RuntimeException(
+                    "Non-public static property {$fqcn}::\${$propName} cannot be accessed inside AOT-compiled closures in {$fileName}:{$startLine}"
+                );
+            }
+            return;
+        }
+
+        if (!$memberToken->is(T_STRING)) {
+            return;
+        }
+
+        $memberName = $memberToken->text;
+        $afterMemberIdx = $this->findNextSignificantIndex($tokens, $memberIdx + 1);
+        $afterMemberToken = $afterMemberIdx !== null ? $tokens[$afterMemberIdx] : null;
+
+        if ($afterMemberToken?->text === '(') {
+            if ($refClass->hasMethod($memberName) && !$refClass->getMethod($memberName)->isPublic()) {
+                throw new RuntimeException(
+                    "Non-public method {$fqcn}::{$memberName}() cannot be called inside AOT-compiled closures in {$fileName}:{$startLine}"
+                );
+            }
+            return;
+        }
+
+        if (strtolower($memberName) === 'class') {
+            return;
+        }
+
+        $const = $refClass->getReflectionConstant($memberName);
+        if ($const !== false && !$const->isPublic()) {
+            throw new RuntimeException(
+                "Non-public constant {$fqcn}::{$memberName} cannot be accessed inside AOT-compiled closures in {$fileName}:{$startLine}"
+            );
+        }
+    }
+
+    /**
+     * Validate that instance member access on a typed closure parameter is accessible from global scope.
+     *
+     * @param array<string, ReflectionClass<object>> $typedParamClasses
+     * @param list<PhpToken> $tokens
+     * @throws RuntimeException
+     */
+    private function validateInstanceAccess(
+        string $varName,
+        array $typedParamClasses,
+        array $tokens,
+        ?int $nextIdx,
+        string $fileName,
+        int $startLine,
+    ): void {
+        if (!isset($typedParamClasses[$varName]) || $nextIdx === null) {
+            return;
+        }
+
+        if (!$tokens[$nextIdx]->is([T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR])) {
+            return;
+        }
+
+        $memberIdx = $this->findNextSignificantIndex($tokens, $nextIdx + 1);
+        if ($memberIdx === null || !$tokens[$memberIdx]->is(T_STRING)) {
+            return;
+        }
+
+        $refClass = $typedParamClasses[$varName];
+        $memberName = $tokens[$memberIdx]->text;
+        $afterMemberIdx = $this->findNextSignificantIndex($tokens, $memberIdx + 1);
+        $afterMemberToken = $afterMemberIdx !== null ? $tokens[$afterMemberIdx] : null;
+
+        if ($afterMemberToken?->text === '(') {
+            if ($refClass->hasMethod($memberName) && !$refClass->getMethod($memberName)->isPublic()) {
+                throw new RuntimeException(
+                    "Non-public method {$refClass->getName()}::{$memberName}() cannot be called inside AOT-compiled closures in {$fileName}:{$startLine}"
+                );
+            }
+            return;
+        }
+
+        if ($refClass->hasProperty($memberName) && !$refClass->getProperty($memberName)->isPublic()) {
+            throw new RuntimeException(
+                "Non-public property {$refClass->getName()}::\${$memberName} cannot be accessed inside AOT-compiled closures in {$fileName}:{$startLine}"
+            );
+        }
     }
 
     /**
@@ -730,6 +1096,26 @@ final class ClosureCodeExtractor
         return $name;
     }
 
+    /**
+     * @param FileImportContext $context
+     */
+    private function resolveConstantName(string $name, array $context): string
+    {
+        if (str_contains($name, '\\')) {
+            return $this->resolveClassName($name, $context);
+        }
+
+        if (isset($context['consts'][$name])) {
+            return '\\' . $context['consts'][$name];
+        }
+
+        if ($context['namespace'] !== '' && defined($context['namespace'] . '\\' . $name)) {
+            return '\\' . $context['namespace'] . '\\' . $name;
+        }
+
+        return $name;
+    }
+
     private function shortName(string $fqcn): string
     {
         $pos = strrpos($fqcn, '\\');
@@ -737,7 +1123,7 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @param array<PhpToken> $tokens
+     * @param array<int, PhpToken> $tokens
      */
     private function findNextSignificantIndex(array $tokens, int $start): ?int
     {
@@ -751,7 +1137,7 @@ final class ClosureCodeExtractor
     }
 
     /**
-     * @param array<PhpToken> $tokens
+     * @param array<int, PhpToken> $tokens
      */
     private function findPrevSignificantIndex(array $tokens, int $start): ?int
     {

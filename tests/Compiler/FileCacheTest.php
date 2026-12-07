@@ -246,6 +246,85 @@ final class FileCacheTest extends TestCase
         self::assertSame(1, $calls);
     }
 
+    public function testNormalizesClassNameCaseInMemoryAndOnDisk(): void
+    {
+        $firstCache = new FileCache($this->cacheDir, autoReload: false);
+        $calls = 0;
+
+        $first = $firstCache->getOrCompile(Address::class, function () use (&$calls): string {
+            $calls++;
+            return $this->makeValidCompiledCode(time(), []);
+        });
+
+        $second = $firstCache->getOrCompile(strtolower(Address::class), function () use (&$calls): string {
+            $calls++;
+            return $this->makeValidCompiledCode(time(), []);
+        });
+
+        self::assertSame(1, $calls);
+        self::assertSame($first, $second);
+
+        $secondCache = new FileCache($this->cacheDir, autoReload: false);
+
+        $third = $secondCache->getOrCompile(strtoupper(Address::class), function () use (&$calls): string {
+            $calls++;
+            return $this->makeValidCompiledCode(time(), []);
+        });
+
+        self::assertSame(1, $calls);
+        self::assertSame([], $third['sources']);
+
+        $files = glob($this->cacheDir . '/*.php');
+        self::assertIsArray($files);
+        self::assertCount(1, $files);
+    }
+
+    public function testRejectsUnwritableCacheDir(): void
+    {
+        $readOnlyDir = $this->cacheDir . '/readonly';
+        mkdir($readOnlyDir, 0555);
+
+        try {
+            clearstatcache(true, $readOnlyDir);
+            if (is_writable($readOnlyDir)) {
+                self::markTestSkipped('Directory remains writable under current user privileges.');
+            }
+
+            $this->expectException(RuntimeException::class);
+            $this->expectExceptionMessageIsOrContains('not writable');
+
+            new FileCache($readOnlyDir);
+        } finally {
+            @chmod($readOnlyDir, 0775);
+        }
+    }
+
+    public function testRecompilesWhenCachedEntryContainsEmptySourcePath(): void
+    {
+        $firstCache = new FileCache($this->cacheDir, autoReload: false);
+        $firstCache->getOrCompile(Address::class, fn(): string => $this->makeValidCompiledCode(time(), []));
+
+        $files = glob($this->cacheDir . '/*.php');
+        if ($files === false || count($files) !== 1) {
+            self::fail('Expected exactly one cache file');
+        }
+
+        file_put_contents($files[0], $this->makeValidCompiledCode(time(), ['   ']));
+        if (function_exists('opcache_invalidate')) {
+            opcache_invalidate($files[0], true);
+        }
+
+        $secondCache = new FileCache($this->cacheDir, autoReload: false);
+        $calls = 0;
+        $entry = $secondCache->getOrCompile(Address::class, function () use (&$calls): string {
+            $calls++;
+            return $this->makeValidCompiledCode(time(), []);
+        });
+
+        self::assertSame(1, $calls);
+        self::assertSame([], $entry['sources']);
+    }
+
     /**
      * @param int $compiledAt
      * @param list<string> $sources

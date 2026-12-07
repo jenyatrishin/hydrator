@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator\Tests;
 
+use Jentry\Hydrator\Compiler\FileCache;
+use Jentry\Hydrator\Exception\CompilationException;
 use Jentry\Hydrator\Exception\HydrationException;
 use Jentry\Hydrator\{Hydrator, HydratorConfig, HydratorMode};
 use Jentry\Hydrator\Tests\Fixture\{
@@ -16,6 +18,7 @@ use Jentry\Hydrator\Tests\Fixture\{
     NonPromotedDto,
     Priority,
     TestCustomerDto,
+    UninitializedDto,
     UnionExtractDto,
 };
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -223,17 +226,16 @@ class HydratorTest extends TestCase
     /**
      * @return void
      */
-    public function testHydrateNonExistentClassThrowsHydrationException(): void
+    public function testHydrateNonExistentClassThrowsCompilationException(): void
     {
         $hydrator = $this->getHydrator();
 
         try {
             // @phpstan-ignore-next-line
             $hydrator->hydrate([], 'Jentry\\Hydrator\\Tests\\Fixture\\NonExistentDto');
-            self::fail('Expected HydrationException to be thrown');
-        } catch (HydrationException $e) {
-            self::assertArrayHasKey('get compile entry error', $e->errors);
-            self::assertInstanceOf(\ReflectionException::class, $e->previousException);
+            self::fail('Expected CompilationException to be thrown');
+        } catch (CompilationException $e) {
+            self::assertSame('Jentry\\Hydrator\\Tests\\Fixture\\NonExistentDto', $e->className);
             self::assertInstanceOf(\ReflectionException::class, $e->getPrevious());
         }
     }
@@ -621,6 +623,97 @@ class HydratorTest extends TestCase
 
         $this->expectException(\JsonException::class);
         $hydrator->toJson($dto);
+    }
+
+    /**
+     * @return void
+     */
+    public function testToJsonThrowsJsonExceptionEvenWhenFlagsOmitJsonThrowOnError(): void
+    {
+        $hydrator = $this->getHydrator();
+        $dto = new CustomerProfileDto(id: 1, name: 'Broken', balance: NAN);
+
+        $this->expectException(\JsonException::class);
+        $hydrator->toJson($dto, JSON_PRETTY_PRINT);
+    }
+
+    /**
+     * @return void
+     */
+    public function testWarmupPrecompilesCacheFile(): void
+    {
+        $hydrator = $this->getHydrator(HydratorMode::PROD);
+        $hydrator->warmup(CustomerName::class);
+
+        $cacheFiles = glob($this->cacheDir . '/*.php');
+        if ($cacheFiles === false || count($cacheFiles) !== 1) {
+            self::fail('Expected exactly one compiled cache file after warmup');
+        }
+
+        $inodeBefore = fileinode($cacheFiles[0]);
+        self::assertIsInt($inodeBefore);
+
+        $secondHydrator = $this->getHydrator(HydratorMode::PROD);
+        $result = $secondHydrator->hydrate(['first_name' => 'Warm', 'last_name' => 'Up'], CustomerName::class);
+
+        clearstatcache(true, $cacheFiles[0]);
+        self::assertSame($inodeBefore, fileinode($cacheFiles[0]));
+        self::assertEquals(new CustomerName(firstName: 'Warm', lastName: 'Up'), $result);
+    }
+
+    /**
+     * @return void
+     */
+    public function testAcceptsInjectedFileCache(): void
+    {
+        $injectedDir = $this->cacheDir . '/injected';
+        $sharedCache = new FileCache($injectedDir, autoReload: false);
+        $hydrator = new Hydrator(
+            new HydratorConfig($this->cacheDir, HydratorMode::PROD),
+            cache: $sharedCache,
+        );
+
+        $result = $hydrator->hydrate(['first_name' => 'Ada', 'last_name' => 'Lovelace'], CustomerName::class);
+
+        self::assertEquals(new CustomerName(firstName: 'Ada', lastName: 'Lovelace'), $result);
+        self::assertSame([], glob($this->cacheDir . '/*.php'));
+        $injectedFiles = glob($injectedDir . '/*.php');
+        self::assertIsArray($injectedFiles);
+        self::assertCount(1, $injectedFiles);
+    }
+
+    /**
+     * @return void
+     */
+    public function testPatchWrapsReadonlyVisibilityErrorInHydrationException(): void
+    {
+        $hydrator = $this->getHydrator();
+        $address = new Address(id: 1, street: 'Old Street');
+
+        try {
+            $hydrator->patch($address, ['street' => 'New Street']);
+            self::fail('Expected HydrationException to be thrown');
+        } catch (HydrationException $e) {
+            self::assertArrayHasKey('patch', $e->errors);
+            self::assertInstanceOf(\Error::class, $e->getPrevious());
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testExtractWrapsRuntimeErrorInHydrationException(): void
+    {
+        $hydrator = $this->getHydrator();
+        $dto = new UninitializedDto();
+
+        try {
+            $hydrator->extract($dto);
+            self::fail('Expected HydrationException to be thrown');
+        } catch (HydrationException $e) {
+            self::assertArrayHasKey('extract', $e->errors);
+            self::assertInstanceOf(\Error::class, $e->getPrevious());
+        }
     }
 
     /**

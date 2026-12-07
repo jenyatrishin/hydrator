@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use Jentry\Hydrator\Metadata\ClassBlueprint;
 use Jentry\Hydrator\Metadata\PropertyBlueprint;
 use Jentry\Hydrator\Metadata\TypeCandidate;
+use Jentry\Hydrator\Tests\Fixture\AbstractDto;
 use Jentry\Hydrator\Tests\Fixture\Address;
 use Jentry\Hydrator\Tests\Fixture\AddressType;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -102,6 +103,52 @@ final class ClassBlueprintTest extends TestCase
         new ClassBlueprint(Address::class, [], ['   ']);
     }
 
+    public function testRejectsAssociativeSourceFiles(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('ClassBlueprint::$sourceFiles must be a list of file paths.');
+
+        // @phpstan-ignore-next-line
+        new ClassBlueprint(Address::class, [], ['main' => __FILE__]);
+    }
+
+    public function testNormalizesLeadingBackslashInClassName(): void
+    {
+        $blueprint = new ClassBlueprint('\\Jentry\\Hydrator\\Tests\\Fixture\\Address', []);
+
+        self::assertSame(Address::class, $blueprint->className);
+    }
+
+    public function testRejectsAbstractClassName(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('cannot be an abstract class');
+
+        new ClassBlueprint(AbstractDto::class, []);
+    }
+
+    public function testRejectsMismatchedPropertyKey(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('must match PropertyBlueprint::$name');
+
+        new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'wrongKey' => $this->makeProperty('street', 'street'),
+            ],
+        );
+    }
+
+    public function testRejectsNonSequentialIntegerSourceFiles(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('ClassBlueprint::$sourceFiles must be a list of file paths.');
+
+        // @phpstan-ignore-next-line
+        new ClassBlueprint(Address::class, [], [1 => __FILE__]);
+    }
+
     private function makeProperty(string $name, string $sourceKey, bool $ignoreExtract = false): PropertyBlueprint
     {
         return new PropertyBlueprint(
@@ -111,7 +158,7 @@ final class ClassBlueprintTest extends TestCase
             allowsNull: false,
             hasDefault: false,
             defaultValue: null,
-            isPromoted: true,
+            inConstructor: true,
             ignoreExtract: $ignoreExtract,
         );
     }

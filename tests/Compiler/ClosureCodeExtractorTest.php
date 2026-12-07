@@ -9,6 +9,7 @@ use Jentry\Hydrator\Attribute\MapFrom;
 use Jentry\Hydrator\Compiler\ClosureCodeExtractor;
 use Jentry\Hydrator\Tests\Fixture\Address;
 use Jentry\Hydrator\Tests\Fixture\AddressType;
+use Jentry\Hydrator\Tests\Fixture\PrivateCtorFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -16,6 +17,10 @@ use RuntimeException;
 #[CoversClass(ClosureCodeExtractor::class)]
 final class ClosureCodeExtractorTest extends TestCase
 {
+    private const string PRIVATE_SUFFIX = '_secret';
+    private static string $privatePrefix = 'secret_';
+    private string $privateField = 'hidden';
+
     public static function normalizeSample(string $value): string
     {
         return trim($value);
@@ -36,6 +41,11 @@ final class ClosureCodeExtractorTest extends TestCase
         return function (string $value): string {
             return trim($value);
         };
+    }
+
+    private static function pickClosureAfterConstantInTernary(bool $useConst): string|Closure
+    {
+        return $useConst ? PHP_EOL : static function (string $v): string { return trim($v); };
     }
 
     public function testExtractsStandaloneStaticFunction(): void
@@ -250,6 +260,265 @@ final class ClosureCodeExtractorTest extends TestCase
         };
 
         $this->expectException(RuntimeException::class);
+        $extractor->extract($closure);
+    }
+
+    public function testRewritesTypesInsideNestedClosuresAndArrowFunctions(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (Address $item): array {
+            $mapped = array_map(static fn(Address $a): DateTimeImmutable => new DateTimeImmutable($a->street), [$item]);
+            return array_map(static function (DateTimeImmutable $d): string {
+                return $d->format('Y-m-d');
+            }, $mapped);
+        };
+
+        $code = $extractor->extract($closure);
+
+        self::assertStringContainsString(
+            'static fn(\Jentry\Hydrator\Tests\Fixture\Address $a): \DateTimeImmutable => new \DateTimeImmutable($a->street)',
+            $code,
+        );
+        self::assertStringContainsString(
+            'static function (\DateTimeImmutable $d): string',
+            $code,
+        );
+    }
+
+    public function testDoesNotCorruptConstantsInArrayDefaultParameters(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (string $v, array $flags = [JSON_THROW_ON_ERROR, JSON_UNESCAPED_UNICODE]): string {
+            return $flags === [] ? $v : trim($v);
+        };
+
+        $code = $extractor->extract($closure);
+
+        self::assertStringContainsString('[JSON_THROW_ON_ERROR, JSON_UNESCAPED_UNICODE]', $code);
+        self::assertStringNotContainsString('\\Jentry\\Hydrator\\Tests\\Compiler\\JSON_UNESCAPED_UNICODE', $code);
+    }
+
+    public function testResolvesImportedAndNamespaceConstantsInTernaryAndExpressions(): void
+    {
+        $tmpFile = sys_get_temp_dir() . '/hydrator_const_test_' . bin2hex(random_bytes(8)) . '.php';
+        $source = <<<'PHP'
+<?php
+declare(strict_types=1);
+namespace Jentry\Hydrator\Tests\TempConstNs;
+use const Jentry\Hydrator\Tests\TempConstNs\LOCAL_TAG as TAG_ALIAS;
+if (!defined(__NAMESPACE__ . '\\LOCAL_TAG')) {
+    define(__NAMESPACE__ . '\\LOCAL_TAG', 'tag');
+}
+return static function (string $v): string {
+    return $v !== '' ? TAG_ALIAS : LOCAL_TAG;
+};
+PHP;
+        file_put_contents($tmpFile, $source);
+
+        try {
+            $closure = require $tmpFile;
+            self::assertInstanceOf(Closure::class, $closure);
+
+            $extractor = new ClosureCodeExtractor();
+            $code = $extractor->extract($closure);
+
+            self::assertStringContainsString(
+                "return \$v !== '' ? \\Jentry\\Hydrator\\Tests\\TempConstNs\\LOCAL_TAG : \\Jentry\\Hydrator\\Tests\\TempConstNs\\LOCAL_TAG;",
+                $code,
+            );
+        } finally {
+            @unlink($tmpFile);
+        }
+    }
+
+    public function testReloadsFileTokensCacheWhenSourceFileChanges(): void
+    {
+        $tmpFile = sys_get_temp_dir() . '/hydrator_reload_test_' . bin2hex(random_bytes(8)) . '.php';
+        $extractor = new ClosureCodeExtractor();
+
+        try {
+            file_put_contents(
+                $tmpFile,
+                "<?php\nreturn static function (string \$v): string { return trim(\$v); };\n",
+            );
+            $first = require $tmpFile;
+            self::assertInstanceOf(Closure::class, $first);
+            self::assertSame(
+                '(static function (string $v): string { return trim($v); })',
+                $extractor->extract($first),
+            );
+
+            file_put_contents(
+                $tmpFile,
+                "<?php\nreturn static function (string \$v): string { return strtoupper(\$v); };\n",
+            );
+            touch($tmpFile, time() + 2);
+            if (function_exists('opcache_invalidate')) {
+                @opcache_invalidate($tmpFile, true);
+            }
+
+            $second = require $tmpFile;
+            self::assertInstanceOf(Closure::class, $second);
+            self::assertSame(
+                '(static function (string $v): string { return strtoupper($v); })',
+                $extractor->extract($second),
+            );
+        } finally {
+            @unlink($tmpFile);
+        }
+    }
+
+    public function testRejectsAnonymousClassStaticMethodFirstClassCallable(): void
+    {
+        $anon = new class {
+            public static function normalize(string $v): string
+            {
+                return trim($v);
+            }
+        };
+
+        $extractor = new ClosureCodeExtractor();
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('anonymous class');
+        $extractor->extract($anon::normalize(...));
+    }
+
+    public function testRejectsPassByReferenceFirstParameter(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (string &$v): string {
+            return $v;
+        };
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('pass-by-reference');
+        $extractor->extract($closure);
+    }
+
+    public function testExtractsParenthesizedNamedArgumentClosuresOnSameLine(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $attr = new MapFrom(pipeline: (static function (string $v): string { return trim($v); }), normalize: (static function (string $v): string { return strtoupper($v); }));
+        self::assertNotNull($attr->pipeline);
+        self::assertNotNull($attr->normalize);
+
+        self::assertSame(
+            '(static function (string $v): string { return trim($v); })',
+            $extractor->extract($attr->pipeline, 'pipeline'),
+        );
+        self::assertSame(
+            '(static function (string $v): string { return strtoupper($v); })',
+            $extractor->extract($attr->normalize, 'normalize'),
+        );
+    }
+
+    public function testHandlesMultiLineStringEndingOnClosureStartLine(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $attr = new MapFrom(source: "multi
+line", pipeline: static function (string $v): string { return trim($v); });
+        self::assertNotNull($attr->pipeline);
+
+        self::assertSame(
+            '(static function (string $v): string { return trim($v); })',
+            $extractor->extract($attr->pipeline, 'pipeline'),
+        );
+    }
+
+    public function testDoesNotConfuseTernaryColonWithNamedArgument(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = self::pickClosureAfterConstantInTernary(false);
+        self::assertInstanceOf(Closure::class, $closure);
+
+        self::assertSame(
+            '(static function (string $v): string { return trim($v); })',
+            $extractor->extract($closure, 'pipeline'),
+        );
+    }
+
+    public function testAllowsPublicStaticMethodCallInsideClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (string $v): string {
+            return ClosureCodeExtractorTest::normalizeSample($v);
+        };
+
+        $code = $extractor->extract($closure);
+
+        self::assertStringContainsString(
+            '\\Jentry\\Hydrator\\Tests\\Compiler\\ClosureCodeExtractorTest::normalizeSample($v)',
+            $code,
+        );
+    }
+
+    public function testRejectsPrivateStaticMethodCallInsideClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (string $v): string {
+            return ClosureCodeExtractorTest::privateNormalize($v);
+        };
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('Non-public method');
+        $extractor->extract($closure);
+    }
+
+    public function testRejectsPrivateStaticPropertyAccessInsideClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (string $v): string {
+            return ClosureCodeExtractorTest::$privatePrefix . $v;
+        };
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('Non-public static property');
+        $extractor->extract($closure);
+    }
+
+    public function testRejectsPrivateClassConstantAccessInsideClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (string $v): string {
+            return $v . ClosureCodeExtractorTest::PRIVATE_SUFFIX;
+        };
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('Non-public constant');
+        $extractor->extract($closure);
+    }
+
+    public function testRejectsPrivateConstructorInstantiationInsideClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('non-public constructor');
+        $extractor->extract(PrivateCtorFixture::createClosure());
+    }
+
+    public function testRejectsPrivateInstanceMethodOnTypedParameterInsideClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (ClosureCodeExtractorTest $target): string {
+            return $target->instanceNormalize('x');
+        };
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('Non-public method');
+        $extractor->extract($closure);
+    }
+
+    public function testRejectsPrivateInstancePropertyOnTypedParameterInsideClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (ClosureCodeExtractorTest $target): string {
+            return $target->privateField;
+        };
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('Non-public property');
         $extractor->extract($closure);
     }
 }

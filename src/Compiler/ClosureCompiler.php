@@ -3,11 +3,12 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator\Compiler;
 
+use InvalidArgumentException;
 use Jentry\Hydrator\Metadata\ClassBlueprint;
 use Jentry\Hydrator\Metadata\PropertyBlueprint;
 use Jentry\Hydrator\Metadata\TypeCandidate;
-use BackedEnum;
 use ReflectionEnum;
+use UnitEnum;
 
 final class ClosureCompiler
 {
@@ -38,7 +39,7 @@ final class ClosureCompiler
                 $extractEntries[] = $this->compileExtractEntry($prop);
             }
 
-            if ($prop->isPromoted) {
+            if ($prop->inConstructor) {
                 $constructorArgs[] = "                {$prop->name}: \$v_{$prop->name},";
             } else {
                 $hasPostInit = true;
@@ -123,28 +124,48 @@ final class ClosureCompiler
 
         $typeResolutionCode = $this->compileTypeResolution($prop, $var, $keyExport);
 
-        $nullBranch = $prop->allowsNull
-            ? "\$mutations[{$nameExport}] = null;"
-            : "\$errors[{$keyExport}] = 'Property {$prop->name} cannot be null';";
+        if ($prop->allowsNull || $prop->pipeline === null) {
+            $nullBranch = $prop->allowsNull
+                ? "\$mutations[{$nameExport}] = null;"
+                : "\$errors[{$keyExport}] = 'Property {$prop->name} cannot be null';";
+
+            return <<<PHP
+                    // --- Patch property: {$prop->name} (from {$keyExport}) ---
+                    if (\array_key_exists({$keyExport}, \$changes)) {
+                        \$raw = \$changes[{$keyExport}];
+                        if (\$raw === null) {
+                            {$nullBranch}
+                        } else {
+                            try {
+                                \$val = {$pipelineExpr};
+            {$typeResolutionCode}
+                                \$mutations[{$nameExport}] = {$var};
+                            } catch (HydrationException \$nested) {
+                                foreach (\$nested->errors as \$nPath => \$nMsg) {
+                                    \$errors[{$keyExport} . '.' . \$nPath] = \$nMsg;
+                                }
+                            } catch (\Throwable \$e) {
+                                \$errors[{$keyExport}] = \$e->getMessage();
+                            }
+                        }
+                    }
+            PHP;
+        }
 
         return <<<PHP
                 // --- Patch property: {$prop->name} (from {$keyExport}) ---
                 if (\array_key_exists({$keyExport}, \$changes)) {
                     \$raw = \$changes[{$keyExport}];
-                    if (\$raw === null) {
-                        {$nullBranch}
-                    } else {
-                        try {
-                            \$val = {$pipelineExpr};
+                    try {
+                        \$val = {$pipelineExpr};
         {$typeResolutionCode}
-                            \$mutations[{$nameExport}] = {$var};
-                        } catch (HydrationException \$nested) {
-                            foreach (\$nested->errors as \$nPath => \$nMsg) {
-                                \$errors[{$keyExport} . '.' . \$nPath] = \$nMsg;
-                            }
-                        } catch (\Throwable \$e) {
-                            \$errors[{$keyExport}] = \$e->getMessage();
+                        \$mutations[{$nameExport}] = {$var};
+                    } catch (HydrationException \$nested) {
+                        foreach (\$nested->errors as \$nPath => \$nMsg) {
+                            \$errors[{$keyExport} . '.' . \$nPath] = \$nMsg;
                         }
+                    } catch (\Throwable \$e) {
+                        \$errors[{$keyExport}] = \$e->getMessage();
                     }
                 }
         PHP;
@@ -158,12 +179,11 @@ final class ClosureCompiler
 
         // 1. Logic when key does not exist in the array
         if ($prop->hasDefault) {
-            $defaultExport = $this->exportValue($prop->defaultValue);
-            $missingBranch = $prop->isPromoted
-                ? "{$var} = {$defaultExport};"
+            $missingBranch = $prop->inConstructor
+                ? "{$var} = {$this->exportValue($prop->defaultValue)};"
                 : "// Default outside constructor remains untouched";
         } elseif ($prop->allowsNull) {
-            $missingBranch = $prop->isPromoted
+            $missingBranch = $prop->inConstructor
                 ? "{$var} = null;"
                 : "\$postInit[{$nameExport}] = null;";
         } else {
@@ -178,7 +198,7 @@ final class ClosureCompiler
 
         $typeResolutionCode = $this->compileTypeResolution($prop, $var, $keyExport);
 
-        $postAssign = !$prop->isPromoted
+        $postAssign = !$prop->inConstructor
             ? "\n                \$postInit[{$nameExport}] = {$var};"
             : '';
 
@@ -210,9 +230,33 @@ final class ClosureCompiler
 
     private function exportValue(mixed $value): string
     {
-        if ($value instanceof BackedEnum) {
+        if ($value instanceof UnitEnum) {
             return '\\' . $value::class . '::' . $value->name;
         }
+
+        if (is_array($value)) {
+            if ($value === []) {
+                return '[]';
+            }
+
+            $isList = array_is_list($value);
+            $items = [];
+            foreach ($value as $k => $v) {
+                $exportedVal = $this->exportValue($v);
+                $items[] = $isList
+                    ? $exportedVal
+                    : var_export($k, true) . ' => ' . $exportedVal;
+            }
+
+            return '[' . implode(', ', $items) . ']';
+        }
+
+        if (is_object($value)) {
+            throw new InvalidArgumentException(
+                sprintf('Default value of object type "%s" cannot be exported for AOT compilation.', $value::class),
+            );
+        }
+
         return var_export($value, true);
     }
 
@@ -232,7 +276,8 @@ final class ClosureCompiler
 
         // 2. DTO collection (#[MapFrom(collectionOf: TagDto::class)])
         if ($prop->collectionOf !== null) {
-            $mapExpr = "\\array_map(static fn(object \$item): array => \$hydrator->extract(\$item), {$propAccess})";
+            $iterableExpr = "(\\is_array({$propAccess}) ? {$propAccess} : \\iterator_to_array({$propAccess}))";
+            $mapExpr = "\\array_map(static fn(object \$item): array => \$hydrator->extract(\$item), {$iterableExpr})";
             $expr = $prop->allowsNull
                 ? "({$propAccess} !== null ? {$mapExpr} : null)"
                 : $mapExpr;
@@ -258,14 +303,14 @@ final class ClosureCompiler
         string $keyExport,
         string $propAccess,
     ): string {
-        if ($type->isBuiltin || $type->name === '') {
+        if ($type->isBuiltin) {
             return "            {$keyExport} => {$propAccess},";
         } elseif ($type->isEnum()) {
             $op = $prop->allowsNull ? '?->' : '->';
             return "            {$keyExport} => {$propAccess}{$op}value,";
         } elseif ($type->isDateTime()) {
             $op = $prop->allowsNull ? '?->' : '->';
-            $format = $prop->dateFormat ? var_export($prop->dateFormat, true) : "\\DateTimeInterface::ATOM";
+            $format = $prop->dateFormat !== null ? var_export($prop->dateFormat, true) : "\\DateTimeInterface::ATOM";
 
             return "            {$keyExport} => {$propAccess}{$op}format({$format}),";
         } elseif ($type->isDto()) {
@@ -291,7 +336,7 @@ final class ClosureCompiler
 
         $arms = [];
         foreach ($sortedTypes as $type) {
-            if ($type->isBuiltin || $type->name === '') {
+            if ($type->isBuiltin) {
                 continue;
             }
 
@@ -300,7 +345,7 @@ final class ClosureCompiler
             if ($type->isEnum()) {
                 $arms[] = "                {$propAccess} instanceof {$fqcn} => {$propAccess}->value,";
             } elseif ($type->isDateTime()) {
-                $format = $prop->dateFormat ? var_export($prop->dateFormat, true) : "\\DateTimeInterface::ATOM";
+                $format = $prop->dateFormat !== null ? var_export($prop->dateFormat, true) : "\\DateTimeInterface::ATOM";
                 $arms[] = "                {$propAccess} instanceof {$fqcn} => {$propAccess}->format({$format}),";
             } elseif ($type->isDto()) {
                 $arms[] = "                {$propAccess} instanceof {$fqcn} => \$hydrator->extract({$propAccess}),";
@@ -320,7 +365,7 @@ final class ClosureCompiler
     private function compileTypeResolution(PropertyBlueprint $prop, string $var, string $keyExport): string
     {
         if ($prop->collectionOf !== null) {
-            return $this->compileCollectionResolution($prop, $var, $keyExport);
+            return $this->compileCollectionResolution($prop->collectionOf, $var, $keyExport);
         }
 
         if ($prop->types === []) {
@@ -334,20 +379,27 @@ final class ClosureCompiler
         return $this->compileUnionType($prop->types, $prop, $var);
     }
 
-    private function compileCollectionResolution(PropertyBlueprint $prop, string $var, string $keyExport): string
+    /**
+     * @param class-string $collectionOf
+     */
+    private function compileCollectionResolution(string $collectionOf, string $var, string $keyExport): string
     {
-        $itemClass = '\\' . ltrim((string)$prop->collectionOf, '\\') . '::class';
+        $itemFqcn = '\\' . ltrim($collectionOf, '\\');
         return <<<PHP
                         if (!\is_iterable(\$val)) {
                             throw new \TypeError('Expected iterable, got ' . \get_debug_type(\$val));
                         }
                         {$var} = [];
                         foreach (\$val as \$idx => \$itemData) {
+                            if (\$itemData instanceof {$itemFqcn}) {
+                                {$var}[\$idx] = \$itemData;
+                                continue;
+                            }
                             if (!\is_array(\$itemData)) {
-                                throw new \TypeError("Element at index [{\$idx}] must be an array");
+                                throw new \TypeError('Element at index [' . \$idx . '] must be an array or {$itemFqcn}');
                             }
                             try {
-                                {$var}[\$idx] = \$hydrator->hydrate(\$itemData, {$itemClass});
+                                {$var}[\$idx] = \$hydrator->hydrate(\$itemData, {$itemFqcn}::class);
                             } catch (HydrationException \$nestedItem) {
                                 foreach (\$nestedItem->errors as \$nPath => \$nMsg) {
                                     \$errors[{$keyExport} . '[' . \$idx . '].' . \$nPath] = \$nMsg;
@@ -426,6 +478,16 @@ final class ClosureCompiler
         PHP;
         }
 
+        if (!$type->isBuiltin) {
+            $fqcn = '\\' . ltrim($type->name, '\\');
+            return <<<PHP
+                        if (!(\$val instanceof {$fqcn})) {
+                            throw new \TypeError('Expected {$fqcn}, got ' . \get_debug_type(\$val));
+                        }
+                        {$var} = \$val;
+        PHP;
+        }
+
         $check = $this->getScalarCondition($type->name);
         $cast = $type->name === 'float' ? '(float) $val' : '$val';
 
@@ -474,14 +536,17 @@ final class ClosureCompiler
     private function getScalarCondition(string $typeName): string
     {
         return match ($typeName) {
-            'string' => '\is_string($val)',
-            'int'    => '\is_int($val)',
-            'float'  => '(\is_float($val) || \is_int($val))',
-            'bool'   => '\is_bool($val)',
-            'array'  => '\is_array($val)',
-            'true'   => '($val === true)',
-            'false'  => '($val === false)',
-            default  => 'true',
+            'string'   => '\is_string($val)',
+            'int'      => '\is_int($val)',
+            'float'    => '(\is_float($val) || \is_int($val))',
+            'bool'     => '\is_bool($val)',
+            'array'    => '\is_array($val)',
+            'object'   => '\is_object($val)',
+            'iterable' => '\is_iterable($val)',
+            'callable' => '\is_callable($val)',
+            'true'     => '($val === true)',
+            'false'    => '($val === false)',
+            default    => 'true',
         };
     }
 
@@ -490,18 +555,20 @@ final class ClosureCompiler
      */
     private function compileUnionType(array $types, PropertyBlueprint $prop, string $var): string
     {
-        $branches = [];
-        $expectedNames = array_map(static fn(TypeCandidate $t): string => $t->name, $types);
+        $sortedTypes = $types;
+        usort($sortedTypes, static fn(TypeCandidate $a, TypeCandidate $b): int => $a->priority() <=> $b->priority());
+
+        $expectedNames = array_map(static fn(TypeCandidate $t): string => $t->name, $sortedTypes);
         $expectedUnionStr = implode('|', $expectedNames);
 
         $allScalars = array_reduce(
-            $types,
+            $sortedTypes,
             static fn(bool $carry, TypeCandidate $t): bool => $carry && $t->isBuiltin,
             true,
         );
 
         if ($allScalars && !in_array('float', $expectedNames, true)) {
-            $conditions = array_map(fn(TypeCandidate $t): string => $this->getScalarCondition($t->name), $types);
+            $conditions = array_map(fn(TypeCandidate $t): string => $this->getScalarCondition($t->name), $sortedTypes);
             $joinedCond = implode(' || ', $conditions);
 
             return <<<PHP
@@ -512,69 +579,89 @@ final class ClosureCompiler
         PHP;
         }
 
+        $assignDone = '$matched_' . $prop->name;
+        $lines = ["                        {$assignDone} = false;"];
 
-        $AssignDone = '$matched_' . $prop->name;
-    $lines = ["                        {$AssignDone} = false;"];
-
-    foreach ($types as $type) {
-        if ($type->isEnum()) {
-            $enumClass = '\\' . ltrim($type->name, '\\');
-            $backingCheck = $this->getEnumBackingCheck($type);
-            $lines[] = <<<PHP
-                        if (!{$AssignDone} && \$val instanceof {$enumClass}) {
-                            {$var} = \$val;
-                            {$AssignDone} = true;
-                        } elseif (!{$AssignDone} && {$backingCheck['condition']} && (null !== (\$enumVal = {$enumClass}::tryFrom(\$val)))) {
-                            {$var} = \$enumVal;
-                            {$AssignDone} = true;
-                        }
-            PHP;
-        } elseif ($type->isDateTime()) {
-            $declaredType = '\\' . ltrim($type->name, '\\');
-            $dtClass = ($declaredType === '\\' . \DateTimeInterface::class)
-                ? '\\DateTimeImmutable'
-                : $declaredType;
-            $lines[] = <<<PHP
-                        if (!{$AssignDone} && \$val instanceof {$declaredType}) {
-                            {$var} = \$val;
-                            {$AssignDone} = true;
-                        } elseif (!{$AssignDone} && \is_string(\$val) && (\$ts = \strtotime(\$val)) !== false) {
-                            {$var} = new {$dtClass}(\$val);
-                            {$AssignDone} = true;
-                        }
-            PHP;
-        } elseif ($type->isDto()) {
-            $dtoClass = '\\' . ltrim($type->name, '\\');
-            $lines[] = <<<PHP
-                        if (!{$AssignDone} && \$val instanceof {$dtoClass}) {
-                            {$var} = \$val;
-                            {$AssignDone} = true;
-                        } elseif (!{$AssignDone} && \is_array(\$val)) {
-                            try {
-                                {$var} = \$hydrator->hydrate(\$val, {$dtoClass}::class);
-                                {$AssignDone} = true;
-                            } catch (HydrationException) {
-                                // Пробуем следующий тип в Union
+        foreach ($sortedTypes as $type) {
+            if ($type->isEnum()) {
+                $enumClass = '\\' . ltrim($type->name, '\\');
+                $backingCheck = $this->getEnumBackingCheck($type);
+                $lines[] = <<<PHP
+                            if (!{$assignDone} && \$val instanceof {$enumClass}) {
+                                {$var} = \$val;
+                                {$assignDone} = true;
+                            } elseif (!{$assignDone} && {$backingCheck['condition']} && (null !== (\$enumVal = {$enumClass}::tryFrom(\$val)))) {
+                                {$var} = \$enumVal;
+                                {$assignDone} = true;
                             }
-                        }
-            PHP;
-        } else {
-            $cond = $this->getScalarCondition($type->name);
-            $cast = $type->name === 'float' ? '(float) $val' : '$val';
-            $lines[] = <<<PHP
-                        if (!{$AssignDone} && {$cond}) {
-                            {$var} = {$cast};
-                            {$AssignDone} = true;
-                        }
-            PHP;
+                PHP;
+            } elseif ($type->isDateTime()) {
+                $declaredType = '\\' . ltrim($type->name, '\\');
+                $dtClass = ($declaredType === '\\' . \DateTimeInterface::class)
+                    ? '\\DateTimeImmutable'
+                    : $declaredType;
+                if ($prop->dateFormat !== null) {
+                    $fmt = var_export('!' . ltrim($prop->dateFormat, '!'), true);
+                    $lines[] = <<<PHP
+                            if (!{$assignDone} && \$val instanceof {$declaredType}) {
+                                {$var} = \$val;
+                                {$assignDone} = true;
+                            } elseif (!{$assignDone} && \is_string(\$val) && (false !== (\$dt = {$dtClass}::createFromFormat({$fmt}, \$val)))) {
+                                {$var} = \$dt;
+                                {$assignDone} = true;
+                            }
+                PHP;
+                } else {
+                    $lines[] = <<<PHP
+                            if (!{$assignDone} && \$val instanceof {$declaredType}) {
+                                {$var} = \$val;
+                                {$assignDone} = true;
+                            } elseif (!{$assignDone} && \is_string(\$val) && \$val !== '' && \strtotime(\$val) !== false) {
+                                {$var} = new {$dtClass}(\$val);
+                                {$assignDone} = true;
+                            }
+                PHP;
+                }
+            } elseif ($type->isDto()) {
+                $dtoClass = '\\' . ltrim($type->name, '\\');
+                $lines[] = <<<PHP
+                            if (!{$assignDone} && \$val instanceof {$dtoClass}) {
+                                {$var} = \$val;
+                                {$assignDone} = true;
+                            } elseif (!{$assignDone} && \is_array(\$val)) {
+                                try {
+                                    {$var} = \$hydrator->hydrate(\$val, {$dtoClass}::class);
+                                    {$assignDone} = true;
+                                } catch (HydrationException) {
+                                    // Try next type in union
+                                }
+                            }
+                PHP;
+            } elseif (!$type->isBuiltin) {
+                $fqcn = '\\' . ltrim($type->name, '\\');
+                $lines[] = <<<PHP
+                            if (!{$assignDone} && \$val instanceof {$fqcn}) {
+                                {$var} = \$val;
+                                {$assignDone} = true;
+                            }
+                PHP;
+            } else {
+                $cond = $this->getScalarCondition($type->name);
+                $cast = $type->name === 'float' ? '(float) $val' : '$val';
+                $lines[] = <<<PHP
+                            if (!{$assignDone} && {$cond}) {
+                                {$var} = {$cast};
+                                {$assignDone} = true;
+                            }
+                PHP;
+            }
         }
-    }
 
-    $lines[] = <<<PHP
-                        if (!{$AssignDone}) {
+        $lines[] = <<<PHP
+                        if (!{$assignDone}) {
                             throw new \TypeError('Expected {$expectedUnionStr}, got ' . \get_debug_type(\$val));
                         }
-    PHP;
+        PHP;
 
         return implode("\n", $lines);
     }

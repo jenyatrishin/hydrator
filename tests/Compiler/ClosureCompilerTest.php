@@ -3,8 +3,10 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator\Tests\Compiler;
 
+use Countable;
 use DateTimeImmutable;
 use DateTimeInterface;
+use InvalidArgumentException;
 use Jentry\Hydrator\Compiler\ClosureCompiler;
 use Jentry\Hydrator\Metadata\ClassBlueprint;
 use Jentry\Hydrator\Metadata\PropertyBlueprint;
@@ -15,6 +17,7 @@ use Jentry\Hydrator\Tests\Fixture\DateTimeInterfaceDto;
 use Jentry\Hydrator\Tests\Fixture\EnumUnionDto;
 use Jentry\Hydrator\Tests\Fixture\Priority;
 use Jentry\Hydrator\Tests\Fixture\UnionExtractDto;
+use Jentry\Hydrator\Tests\Fixture\UnitStatus;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -37,7 +40,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: false,
                     hasDefault: false,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
             ],
         );
@@ -64,7 +67,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: true,
                     hasDefault: true,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
                 'formattedDate' => new PropertyBlueprint(
                     name: 'formattedDate',
@@ -76,7 +79,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: true,
                     hasDefault: true,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                     dateFormat: 'Y-m-d',
                 ),
                 'flexible' => new PropertyBlueprint(
@@ -91,7 +94,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: true,
                     hasDefault: true,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
             ],
         );
@@ -141,7 +144,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: false,
                     hasDefault: false,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
                 'intEnumOrString' => new PropertyBlueprint(
                     name: 'intEnumOrString',
@@ -153,7 +156,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: false,
                     hasDefault: false,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
                 'singleIntEnum' => new PropertyBlueprint(
                     name: 'singleIntEnum',
@@ -164,7 +167,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: false,
                     hasDefault: true,
                     defaultValue: Priority::LOW,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
             ],
         );
@@ -200,7 +203,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: false,
                     hasDefault: false,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
                 'scheduledOn' => new PropertyBlueprint(
                     name: 'scheduledOn',
@@ -211,7 +214,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: false,
                     hasDefault: false,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                     dateFormat: 'Y-m-d',
                 ),
                 'flexibleDate' => new PropertyBlueprint(
@@ -224,7 +227,7 @@ final class ClosureCompilerTest extends TestCase
                     allowsNull: false,
                     hasDefault: false,
                     defaultValue: null,
-                    isPromoted: true,
+                    inConstructor: true,
                 ),
             ],
         );
@@ -251,5 +254,232 @@ final class ClosureCompilerTest extends TestCase
             '$v_flexibleDate = new \DateTimeImmutable($val);',
             $code,
         );
+    }
+
+    public function testCompileValidatesUnitEnumInterfacesObjectAndIterable(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'unitStatus' => new PropertyBlueprint(
+                    name: 'unitStatus',
+                    sourceKey: 'unitStatus',
+                    types: [new TypeCandidate(UnitStatus::class, false)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+                'countableOrString' => new PropertyBlueprint(
+                    name: 'countableOrString',
+                    sourceKey: 'countableOrString',
+                    types: [
+                        new TypeCandidate(Countable::class, false),
+                        new TypeCandidate('string', true),
+                    ],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+                'payload' => new PropertyBlueprint(
+                    name: 'payload',
+                    sourceKey: 'payload',
+                    types: [
+                        new TypeCandidate('object', true),
+                        new TypeCandidate('iterable', true),
+                    ],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString(
+            'if (!($val instanceof \Jentry\Hydrator\Tests\Fixture\UnitStatus))',
+            $code,
+        );
+        self::assertStringContainsString(
+            'if (!$matched_countableOrString && $val instanceof \Countable)',
+            $code,
+        );
+        self::assertStringContainsString(
+            'if (!(\is_object($val) || \is_iterable($val)))',
+            $code,
+        );
+    }
+
+    public function testCompileUnionTypeHonorsDateFormatAndSortsCandidatesByPriority(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: UnionExtractDto::class,
+            properties: [
+                'formattedDate' => new PropertyBlueprint(
+                    name: 'formattedDate',
+                    sourceKey: 'formattedDate',
+                    types: [
+                        new TypeCandidate('string', true),
+                        new TypeCandidate(DateTimeImmutable::class, false),
+                    ],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                    dateFormat: 'Y-m-d',
+                ),
+                'status' => new PropertyBlueprint(
+                    name: 'status',
+                    sourceKey: 'status',
+                    types: [
+                        new TypeCandidate('string', true),
+                        new TypeCandidate(AddressType::class, false),
+                    ],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString(
+            "elseif (!\$matched_formattedDate && \\is_string(\$val) && (false !== (\$dt = \\DateTimeImmutable::createFromFormat('!Y-m-d', \$val))))",
+            $code,
+        );
+        self::assertStringNotContainsString('strtotime', $code);
+
+        $enumPos = strpos($code, '\Jentry\Hydrator\Tests\Fixture\AddressType::tryFrom($val)');
+        $stringPos = strpos($code, 'if (!$matched_status && \is_string($val))');
+        self::assertIsInt($enumPos);
+        self::assertIsInt($stringPos);
+        self::assertLessThan($stringPos, $enumPos);
+    }
+
+    public function testCompileCollectionAcceptsPrebuiltDtosAndExtractsIterables(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'addresses' => new PropertyBlueprint(
+                    name: 'addresses',
+                    sourceKey: 'addresses',
+                    types: [new TypeCandidate('iterable', true)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                    collectionOf: Address::class,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString(
+            'if ($itemData instanceof \Jentry\Hydrator\Tests\Fixture\Address)',
+            $code,
+        );
+        self::assertStringContainsString(
+            '(\is_array($dto->addresses) ? $dto->addresses : \iterator_to_array($dto->addresses))',
+            $code,
+        );
+    }
+
+    public function testCompileExportsUnitEnumDefaultAndRejectsObjectConstructorDefault(): void
+    {
+        $compiler = new ClosureCompiler();
+        $unitEnumBlueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'status' => new PropertyBlueprint(
+                    name: 'status',
+                    sourceKey: 'status',
+                    types: [new TypeCandidate(UnitStatus::class, false)],
+                    allowsNull: false,
+                    hasDefault: true,
+                    defaultValue: UnitStatus::ACTIVE,
+                    inConstructor: true,
+                ),
+                'nonConstructorDate' => new PropertyBlueprint(
+                    name: 'nonConstructorDate',
+                    sourceKey: 'nonConstructorDate',
+                    types: [new TypeCandidate(DateTimeImmutable::class, false)],
+                    allowsNull: false,
+                    hasDefault: true,
+                    defaultValue: new DateTimeImmutable('2025-01-01T00:00:00+00:00'),
+                    inConstructor: false,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($unitEnumBlueprint);
+
+        self::assertStringContainsString(
+            '$v_status = \Jentry\Hydrator\Tests\Fixture\UnitStatus::ACTIVE;',
+            $code,
+        );
+
+        $objectDefaultBlueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'createdAt' => new PropertyBlueprint(
+                    name: 'createdAt',
+                    sourceKey: 'createdAt',
+                    types: [new TypeCandidate(DateTimeImmutable::class, false)],
+                    allowsNull: false,
+                    hasDefault: true,
+                    defaultValue: new DateTimeImmutable('2025-01-01T00:00:00+00:00'),
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('cannot be exported for AOT compilation');
+
+        $compiler->compile($objectDefaultBlueprint);
+    }
+
+    public function testCompilePatchRunsPipelineOnNullForNonNullableProperty(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'street' => new PropertyBlueprint(
+                    name: 'street',
+                    sourceKey: 'street',
+                    types: [new TypeCandidate('string', true)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                    pipeline: static function (?string $value): string { return $value ?? ''; }, // @phpstan-ignore-line
+                ),
+                'plain' => new PropertyBlueprint(
+                    name: 'plain',
+                    sourceKey: 'plain',
+                    types: [new TypeCandidate('string', true)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringNotContainsString("Property street cannot be null", $code);
+        self::assertStringContainsString("Property plain cannot be null", $code);
     }
 }

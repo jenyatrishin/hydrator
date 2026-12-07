@@ -3,8 +3,14 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator\Metadata;
 
+use Closure;
+use InvalidArgumentException;
+use ReflectionClass;
+
 final readonly class PropertyBlueprint
 {
+    private const string IDENTIFIER_PATTERN = '/^[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*$/';
+
     /**
      * @param string $name
      * @param string $sourceKey
@@ -12,12 +18,14 @@ final readonly class PropertyBlueprint
      * @param bool $allowsNull
      * @param bool $hasDefault
      * @param mixed $defaultValue
-     * @param bool $isPromoted
-     * @param \Closure|null $pipeline
-     * @param \Closure|null $normalize
+     * @param bool $inConstructor Whether the property is initialized via a constructor parameter
+     * @param (Closure(never): mixed)|null $pipeline
+     * @param (Closure(never): mixed)|null $normalize
      * @param class-string|null $collectionOf
-     * @param string|null $dateFormat
+     * @param non-empty-string|null $dateFormat
      * @param bool $ignoreExtract
+     *
+     * @throws InvalidArgumentException
      */
     public function __construct(
         public string $name,
@@ -26,11 +34,58 @@ final readonly class PropertyBlueprint
         public bool $allowsNull,
         public bool $hasDefault,
         public mixed $defaultValue,
-        public bool $isPromoted,
-        public ?\Closure $pipeline = null,
-        public ?\Closure $normalize = null,
+        public bool $inConstructor,
+        public ?Closure $pipeline = null,
+        public ?Closure $normalize = null,
         public ?string $collectionOf = null,
         public ?string $dateFormat = null,
-        public bool $ignoreExtract = false
-    ) {}
+        public bool $ignoreExtract = false,
+    ) {
+        if (preg_match(self::IDENTIFIER_PATTERN, $this->name) !== 1) {
+            throw new InvalidArgumentException(
+                sprintf('PropertyBlueprint::$name "%s" must be a valid PHP property identifier.', $this->name),
+            );
+        }
+
+        if (trim($this->sourceKey) === '') {
+            throw new InvalidArgumentException('PropertyBlueprint::$sourceKey cannot be an empty string.');
+        }
+
+        $expectedIndex = 0;
+        foreach ($this->types as $index => $type) {
+            if ($index !== $expectedIndex) {
+                throw new InvalidArgumentException('PropertyBlueprint::$types must be a list of TypeCandidate instances.');
+            }
+            $expectedIndex++;
+        }
+
+        if (!$this->hasDefault && $this->defaultValue !== null) {
+            throw new InvalidArgumentException('PropertyBlueprint::$defaultValue must be null when $hasDefault is false.');
+        }
+
+        if ($this->dateFormat !== null && trim($this->dateFormat) === '') {
+            throw new InvalidArgumentException('PropertyBlueprint::$dateFormat cannot be an empty string.');
+        }
+
+        if ($this->collectionOf !== null) {
+            $normalizedCollectionOf = ltrim($this->collectionOf, '\\');
+            if (
+                !class_exists($normalizedCollectionOf)
+                || enum_exists($normalizedCollectionOf)
+                || (new ReflectionClass($normalizedCollectionOf))->isAbstract()
+            ) {
+                throw new InvalidArgumentException(
+                    sprintf('PropertyBlueprint::$collectionOf class "%s" must be an existing instantiable DTO class name.', $this->collectionOf),
+                );
+            }
+        }
+
+        if ($this->ignoreExtract && $this->normalize !== null) {
+            throw new InvalidArgumentException('PropertyBlueprint::$normalize cannot be combined with $ignoreExtract = true.');
+        }
+
+        if ($this->collectionOf !== null && $this->dateFormat !== null) {
+            throw new InvalidArgumentException('PropertyBlueprint::$collectionOf cannot be combined with $dateFormat.');
+        }
+    }
 }

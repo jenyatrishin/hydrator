@@ -3,11 +3,15 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator\Metadata;
 
+use InvalidArgumentException;
 use Jentry\Hydrator\Attribute\MapFrom;
 use ReflectionClass;
+use ReflectionIntersectionType;
 use ReflectionNamedType;
 use ReflectionParameter;
 use ReflectionProperty;
+use ReflectionType;
+use ReflectionUnionType;
 
 final class ReflectionExtractor
 {
@@ -19,17 +23,21 @@ final class ReflectionExtractor
      * @param class-string<T> $className
      * @return ClassBlueprint<T>
      * @throws \ReflectionException
+     * @throws InvalidArgumentException
      */
     public function extract(string $className): ClassBlueprint
     {
-        if (isset($this->memoryCache[$className])) {
+        /** @var class-string<T> $normalizedClassName */
+        $normalizedClassName = ltrim($className, '\\');
+
+        if (isset($this->memoryCache[$normalizedClassName])) {
             /** @var ClassBlueprint<T> $cached */
-            $cached = $this->memoryCache[$className];
+            $cached = $this->memoryCache[$normalizedClassName];
             return $cached;
         }
 
-        $blueprint = $this->doExtract($className);
-        $this->memoryCache[$className] = $blueprint;
+        $blueprint = $this->doExtract($normalizedClassName);
+        $this->memoryCache[$normalizedClassName] = $blueprint;
 
         return $blueprint;
     }
@@ -51,36 +59,38 @@ final class ReflectionExtractor
 
         $properties = [];
         foreach ($refClass->getProperties(ReflectionProperty::IS_PUBLIC) as $prop) {
-            if ($prop->isStatic()) {
+            if ($prop->isStatic() || $prop->isVirtual()) {
                 continue;
             }
 
             $name = $prop->getName();
             $param = $constructorParams[$name] ?? null;
 
+            if ($param === null && ($prop->isPrivateSet() || $prop->isProtectedSet())) {
+                continue;
+            }
+
             $attr = ($prop->getAttributes(MapFrom::class)[0] ?? $param?->getAttributes(MapFrom::class)[0] ?? null)
                 ?->newInstance();
 
             $type = $prop->getType();
 
-            $hasDefault = $param instanceof ReflectionParameter
-                ? $param->isDefaultValueAvailable()
-                : $prop->hasDefaultValue();
-
-            $defaultValue = match (true) {
-                $param instanceof ReflectionParameter && $param->isDefaultValueAvailable() => $param->getDefaultValue(),
-                $prop->hasDefaultValue() => $prop->getDefaultValue(),
-                default => null,
-            };
+            if ($param instanceof ReflectionParameter) {
+                $hasDefault = $param->isDefaultValueAvailable();
+                $defaultValue = $hasDefault ? $param->getDefaultValue() : null;
+            } else {
+                $hasDefault = $prop->hasDefaultValue();
+                $defaultValue = $hasDefault ? $prop->getDefaultValue() : null;
+            }
 
             $properties[$name] = new PropertyBlueprint(
                 name: $name,
                 sourceKey: $attr->source ?? $name,
-                types: $this->extractTypes($type),
+                types: $this->extractTypes($type, $prop, $refClass),
                 allowsNull: $type?->allowsNull() ?? true,
                 hasDefault: $hasDefault,
                 defaultValue: $defaultValue,
-                isPromoted: $param !== null,
+                inConstructor: $param !== null,
                 pipeline: $attr?->pipeline,
                 normalize: $attr?->normalize,
                 collectionOf: $attr?->collectionOf,
@@ -88,6 +98,19 @@ final class ReflectionExtractor
                 ignoreExtract: $attr->ignoreExtract ?? false
             );
         }
+
+        foreach ($constructorParams as $paramName => $param) {
+            if (!isset($properties[$paramName]) && !$param->isDefaultValueAvailable() && !$param->isVariadic()) {
+                throw new InvalidArgumentException(
+                    sprintf(
+                        'Required constructor parameter "$%s" of %s has no matching public property.',
+                        $paramName,
+                        $className,
+                    ),
+                );
+            }
+        }
+
         $sourceFiles = $this->collectSourceFiles($refClass);
 
         return new ClassBlueprint($className, $properties, $sourceFiles);
@@ -102,7 +125,10 @@ final class ReflectionExtractor
      */
     private function collectSourceFiles(ReflectionClass $refClass): array
     {
+        /** @var array<non-empty-string, true> $files */
         $files = [];
+        /** @var array<class-string, true> $visitedTraits */
+        $visitedTraits = [];
 
         $current = $refClass;
         while ($current !== false) {
@@ -110,9 +136,7 @@ final class ReflectionExtractor
                 $files[$file] = true;
             }
             foreach ($current->getTraits() as $trait) {
-                if ($traitFile = $trait->getFileName()) {
-                    $files[$traitFile] = true;
-                }
+                $this->collectTraitSourceFiles($trait, $files, $visitedTraits);
             }
             $current = $current->getParentClass();
         }
@@ -121,23 +145,77 @@ final class ReflectionExtractor
     }
 
     /**
-     * @param \ReflectionType|null $type
-     * @return list<TypeCandidate>
+     * @param ReflectionClass<object> $trait
+     * @param array<non-empty-string, true> $files
+     * @param array<class-string, true> $visitedTraits
      */
-    private function extractTypes(?\ReflectionType $type): array
-    {
-        if ($type instanceof \ReflectionNamedType) {
+    private function collectTraitSourceFiles(
+        ReflectionClass $trait,
+        array &$files,
+        array &$visitedTraits,
+    ): void {
+        $traitName = $trait->getName();
+        if (isset($visitedTraits[$traitName])) {
+            return;
+        }
+        $visitedTraits[$traitName] = true;
+
+        if ($traitFile = $trait->getFileName()) {
+            $files[$traitFile] = true;
+        }
+
+        foreach ($trait->getTraits() as $nestedTrait) {
+            $this->collectTraitSourceFiles($nestedTrait, $files, $visitedTraits);
+        }
+    }
+
+    /**
+     * @param ReflectionType|null $type
+     * @param ReflectionProperty $prop
+     * @param ReflectionClass<object> $refClass
+     * @return list<TypeCandidate>
+     * @throws InvalidArgumentException
+     */
+    private function extractTypes(
+        ?ReflectionType $type,
+        ReflectionProperty $prop,
+        ReflectionClass $refClass,
+    ): array {
+        if ($type instanceof ReflectionIntersectionType) {
+            throw new InvalidArgumentException(
+                sprintf(
+                    'Intersection types are not supported on property %s::$%s.',
+                    $prop->getDeclaringClass()->getName(),
+                    $prop->getName(),
+                ),
+            );
+        }
+
+        if ($type instanceof ReflectionNamedType) {
             if ($type->getName() === 'null' || $type->getName() === 'mixed') {
                 return [];
             }
-            return [new TypeCandidate($type->getName(), $type->isBuiltin())];
+            return [new TypeCandidate($this->resolveTypeName($type, $prop, $refClass), $type->isBuiltin())];
         }
 
-        if ($type instanceof \ReflectionUnionType) {
+        if ($type instanceof ReflectionUnionType) {
             $candidates = [];
             foreach ($type->getTypes() as $subType) {
-                if ($subType instanceof \ReflectionNamedType && $subType->getName() !== 'null') {
-                    $candidates[] = new TypeCandidate($subType->getName(), $subType->isBuiltin());
+                if (!$subType instanceof ReflectionNamedType) {
+                    throw new InvalidArgumentException(
+                        sprintf(
+                            'Intersection types are not supported on property %s::$%s.',
+                            $prop->getDeclaringClass()->getName(),
+                            $prop->getName(),
+                        ),
+                    );
+                }
+
+                if ($subType->getName() !== 'null') {
+                    $candidates[] = new TypeCandidate(
+                        $this->resolveTypeName($subType, $prop, $refClass),
+                        $subType->isBuiltin(),
+                    );
                 }
             }
 
@@ -150,5 +228,53 @@ final class ReflectionExtractor
         }
 
         return [];
+    }
+
+    /**
+     * @param ReflectionNamedType $type
+     * @param ReflectionProperty $prop
+     * @param ReflectionClass<object> $refClass
+     * @return string
+     * @throws InvalidArgumentException
+     */
+    private function resolveTypeName(
+        ReflectionNamedType $type,
+        ReflectionProperty $prop,
+        ReflectionClass $refClass,
+    ): string {
+        $name = $type->getName();
+        if ($type->isBuiltin()) {
+            return $name;
+        }
+
+        return match (strtolower($name)) {
+            'self' => $prop->getDeclaringClass()->getName(),
+            'static' => $refClass->getName(),
+            'parent' => $this->resolveParentTypeName($prop),
+            default => $name,
+        };
+    }
+
+    /**
+     * @param ReflectionProperty $prop
+     * @return string
+     * @throws InvalidArgumentException
+     */
+    private function resolveParentTypeName(ReflectionProperty $prop): string
+    {
+        $declaringClass = $prop->getDeclaringClass();
+        $parentClass = $declaringClass->getParentClass();
+        if ($parentClass === false) {
+            throw new InvalidArgumentException(
+                sprintf(
+                    'Cannot resolve "parent" type on property %s::$%s because class %s has no parent.',
+                    $declaringClass->getName(),
+                    $prop->getName(),
+                    $declaringClass->getName(),
+                ),
+            );
+        }
+
+        return $parentClass->getName();
     }
 }
