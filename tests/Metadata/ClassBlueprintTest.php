@@ -11,6 +11,7 @@ use Jentry\Hydrator\Metadata\TypeCandidate;
 use Jentry\Hydrator\Tests\Fixture\AbstractDto;
 use Jentry\Hydrator\Tests\Fixture\Address;
 use Jentry\Hydrator\Tests\Fixture\AddressType;
+use Jentry\Hydrator\Tests\Fixture\PrivateCtorFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -125,6 +126,14 @@ final class ClassBlueprintTest extends TestCase
         $this->expectExceptionMessageIsOrContains('cannot be an abstract class');
 
         new ClassBlueprint(AbstractDto::class, []);
+    }
+
+    public function testRejectsClassWithNonPublicConstructor(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('must have a public constructor');
+
+        new ClassBlueprint(PrivateCtorFixture::class, []);
     }
 
     public function testRejectsMismatchedPropertyKey(): void

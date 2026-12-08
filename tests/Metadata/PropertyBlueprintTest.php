@@ -10,6 +10,7 @@ use Jentry\Hydrator\Metadata\TypeCandidate;
 use Jentry\Hydrator\Tests\Fixture\AbstractDto;
 use Jentry\Hydrator\Tests\Fixture\Address;
 use Jentry\Hydrator\Tests\Fixture\AddressType;
+use Jentry\Hydrator\Tests\Fixture\PrivateCtorFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -200,6 +201,22 @@ final class PropertyBlueprintTest extends TestCase
             defaultValue: null,
             inConstructor: true,
             collectionOf: AbstractDto::class,
+        );
+    }
+
+    public function testRejectsNonPublicConstructorCollectionOf(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        new PropertyBlueprint(
+            name: 'items',
+            sourceKey: 'items',
+            types: [new TypeCandidate('array', true)],
+            allowsNull: false,
+            hasDefault: false,
+            defaultValue: null,
+            inConstructor: true,
+            collectionOf: PrivateCtorFixture::class,
         );
     }
 

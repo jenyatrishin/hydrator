@@ -34,9 +34,17 @@ final readonly class ClassBlueprint
             );
         }
 
-        if ((new ReflectionClass($normalizedClassName))->isAbstract()) {
+        $refClass = new ReflectionClass($normalizedClassName);
+        if ($refClass->isAbstract()) {
             throw new InvalidArgumentException(
                 sprintf('ClassBlueprint::$className "%s" cannot be an abstract class.', $normalizedClassName),
+            );
+        }
+
+        $constructor = $refClass->getConstructor();
+        if ($constructor !== null && !$constructor->isPublic()) {
+            throw new InvalidArgumentException(
+                sprintf('ClassBlueprint::$className "%s" must have a public constructor.', $normalizedClassName),
             );
         }
 

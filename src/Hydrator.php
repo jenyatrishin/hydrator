@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator;
 
+use Exception;
 use Jentry\Hydrator\Compiler\ClosureCompiler;
 use Jentry\Hydrator\Compiler\FileCache;
 use Jentry\Hydrator\Exception\CompilationException;
@@ -51,9 +52,9 @@ final readonly class Hydrator implements HydratorInterface
             $result = ($entry['hydrator'])($data, $this);
 
             return $result;
-        } catch (HydrationException $e) {
+        } catch (CompilationException|HydrationException $e) {
             throw $e;
-        } catch (Throwable $e) {
+        } catch (Exception $e) {
             throw new HydrationException(['hydrate' => $e->getMessage()], $e);
         }
     }
@@ -75,9 +76,9 @@ final readonly class Hydrator implements HydratorInterface
             $result = ($entry['patcher'])($dto, $changes, $this);
 
             return $result;
-        } catch (HydrationException $e) {
+        } catch (CompilationException|HydrationException $e) {
             throw $e;
-        } catch (Throwable $e) {
+        } catch (Exception $e) {
             throw new HydrationException(['patch' => $e->getMessage()], $e);
         }
     }
@@ -96,9 +97,9 @@ final readonly class Hydrator implements HydratorInterface
 
         try {
             return ($entry['extractor'])($dto, $this);
-        } catch (HydrationException $e) {
+        } catch (CompilationException|HydrationException $e) {
             throw $e;
-        } catch (Throwable $e) {
+        } catch (Exception $e) {
             throw new HydrationException(['extract' => $e->getMessage()], $e);
         }
     }

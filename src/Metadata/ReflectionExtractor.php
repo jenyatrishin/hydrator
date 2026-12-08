@@ -51,9 +51,16 @@ final class ReflectionExtractor
     private function doExtract(string $className): ClassBlueprint
     {
         $refClass = new ReflectionClass($className);
+        $constructor = $refClass->getConstructor();
+        if ($constructor !== null && !$constructor->isPublic()) {
+            throw new InvalidArgumentException(
+                sprintf('Class "%s" must have a public constructor.', $className),
+            );
+        }
+
         $constructorParams = [];
 
-        foreach ($refClass->getConstructor()?->getParameters() ?? [] as $param) {
+        foreach ($constructor?->getParameters() ?? [] as $param) {
             $constructorParams[$param->getName()] = $param;
         }
 

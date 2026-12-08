@@ -12,6 +12,8 @@ use UnitEnum;
 
 final class ClosureCompiler
 {
+    private const string ISO_DATE_PATTERN = '/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i';
+
     public function __construct(
         private readonly ClosureCodeExtractor $closureExtractor = new ClosureCodeExtractor(),
     ) {}
@@ -60,6 +62,7 @@ final class ClosureCompiler
 
         declare(strict_types=1);
 
+        use Jentry\Hydrator\Exception\CompilationException;
         use Jentry\Hydrator\Exception\HydrationException;
         use Jentry\Hydrator\Hydrator;
 
@@ -123,6 +126,7 @@ final class ClosureCompiler
         }
 
         $typeResolutionCode = $this->compileTypeResolution($prop, $var, $keyExport);
+        $resolutionBlock = $this->wrapNullablePipelineResolution($prop, $var, $typeResolutionCode);
 
         if ($prop->allowsNull || $prop->pipeline === null) {
             $nullBranch = $prop->allowsNull
@@ -138,13 +142,15 @@ final class ClosureCompiler
                         } else {
                             try {
                                 \$val = {$pipelineExpr};
-            {$typeResolutionCode}
+            {$resolutionBlock}
                                 \$mutations[{$nameExport}] = {$var};
+                            } catch (CompilationException \$e) {
+                                throw \$e;
                             } catch (HydrationException \$nested) {
                                 foreach (\$nested->errors as \$nPath => \$nMsg) {
                                     \$errors[{$keyExport} . '.' . \$nPath] = \$nMsg;
                                 }
-                            } catch (\Throwable \$e) {
+                            } catch (\TypeError|\ValueError|\Exception \$e) {
                                 \$errors[{$keyExport}] = \$e->getMessage();
                             }
                         }
@@ -160,11 +166,13 @@ final class ClosureCompiler
                         \$val = {$pipelineExpr};
         {$typeResolutionCode}
                         \$mutations[{$nameExport}] = {$var};
+                    } catch (CompilationException \$e) {
+                        throw \$e;
                     } catch (HydrationException \$nested) {
                         foreach (\$nested->errors as \$nPath => \$nMsg) {
                             \$errors[{$keyExport} . '.' . \$nPath] = \$nMsg;
                         }
-                    } catch (\Throwable \$e) {
+                    } catch (\TypeError|\ValueError|\Exception \$e) {
                         \$errors[{$keyExport}] = \$e->getMessage();
                     }
                 }
@@ -197,6 +205,7 @@ final class ClosureCompiler
         }
 
         $typeResolutionCode = $this->compileTypeResolution($prop, $var, $keyExport);
+        $resolutionBlock = $this->wrapNullablePipelineResolution($prop, $var, $typeResolutionCode);
 
         $postAssign = !$prop->inConstructor
             ? "\n                \$postInit[{$nameExport}] = {$var};"
@@ -215,12 +224,14 @@ final class ClosureCompiler
                 {$nullCheck}{
                     try {
                         \$val = {$pipelineExpr};
-        {$typeResolutionCode}{$postAssign}
+        {$resolutionBlock}{$postAssign}
+                    } catch (CompilationException \$e) {
+                        throw \$e;
                     } catch (HydrationException \$nested) {
                         foreach (\$nested->errors as \$nPath => \$nMsg) {
                             \$errors[{$keyExport} . '.' . \$nPath] = \$nMsg;
                         }
-                    } catch (\Throwable \$e) {
+                    } catch (\TypeError|\ValueError|\Exception \$e) {
                         \$errors[{$keyExport}] = \$e->getMessage();
                     }
                 }
@@ -362,6 +373,21 @@ final class ClosureCompiler
         return "            {$keyExport} => match (true) {\n{$armsCode}\n            },";
     }
 
+    private function wrapNullablePipelineResolution(PropertyBlueprint $prop, string $var, string $typeResolutionCode): string
+    {
+        if (!$prop->allowsNull || $prop->pipeline === null) {
+            return $typeResolutionCode;
+        }
+
+        return <<<PHP
+                        if (\$val === null) {
+                            {$var} = null;
+                        } else {
+        {$typeResolutionCode}
+                        }
+        PHP;
+    }
+
     private function compileTypeResolution(PropertyBlueprint $prop, string $var, string $keyExport): string
     {
         if ($prop->collectionOf !== null) {
@@ -427,7 +453,8 @@ final class ClosureCompiler
                             {$var} = \$val;
                         } elseif (\is_string(\$val)) {
                             \$dt = {$dtClass}::createFromFormat({$fmt}, \$val);
-                            if (\$dt === false) {
+                            \$dtErrors = {$dtClass}::getLastErrors();
+                            if (\$dt === false || (\$dtErrors !== false && (\$dtErrors['warning_count'] > 0 || \$dtErrors['error_count'] > 0))) {
                                 throw new \ValueError("Invalid date format, expected {$rawFmt}");
                             }
                             {$var} = \$dt;
@@ -607,18 +634,30 @@ final class ClosureCompiler
                                 {$var} = \$val;
                                 {$assignDone} = true;
                             } elseif (!{$assignDone} && \is_string(\$val) && (false !== (\$dt = {$dtClass}::createFromFormat({$fmt}, \$val)))) {
-                                {$var} = \$dt;
-                                {$assignDone} = true;
+                                \$dtErrors = {$dtClass}::getLastErrors();
+                                if (\$dtErrors === false || (\$dtErrors['warning_count'] === 0 && \$dtErrors['error_count'] === 0)) {
+                                    {$var} = \$dt;
+                                    {$assignDone} = true;
+                                }
                             }
                 PHP;
                 } else {
+                    $isoPattern = var_export(self::ISO_DATE_PATTERN, true);
                     $lines[] = <<<PHP
                             if (!{$assignDone} && \$val instanceof {$declaredType}) {
                                 {$var} = \$val;
                                 {$assignDone} = true;
-                            } elseif (!{$assignDone} && \is_string(\$val) && \$val !== '' && \strtotime(\$val) !== false) {
-                                {$var} = new {$dtClass}(\$val);
-                                {$assignDone} = true;
+                            } elseif (!{$assignDone} && \is_string(\$val) && \preg_match({$isoPattern}, \$val) === 1) {
+                                try {
+                                    \$dt = new {$dtClass}(\$val);
+                                    \$dtErrors = {$dtClass}::getLastErrors();
+                                    if (\$dtErrors === false || (\$dtErrors['warning_count'] === 0 && \$dtErrors['error_count'] === 0)) {
+                                        {$var} = \$dt;
+                                        {$assignDone} = true;
+                                    }
+                                } catch (\Exception) {
+                                    // Try next type in union
+                                }
                             }
                 PHP;
                 }

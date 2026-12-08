@@ -16,8 +16,12 @@ use Jentry\Hydrator\Tests\Fixture\{
     DateTimeInterfaceDto,
     EnumUnionDto,
     NonPromotedDto,
+    NullablePipelineDto,
+    ParentWithUncompilableNestedDto,
     Priority,
+    PrivateCtorFixture,
     TestCustomerDto,
+    UncompilableNestedDto,
     UninitializedDto,
     UnionExtractDto,
 };
@@ -685,34 +689,154 @@ class HydratorTest extends TestCase
     /**
      * @return void
      */
-    public function testPatchWrapsReadonlyVisibilityErrorInHydrationException(): void
+    public function testPatchPropagatesReadonlyVisibilityError(): void
     {
         $hydrator = $this->getHydrator();
         $address = new Address(id: 1, street: 'Old Street');
 
+        $this->expectException(\Error::class);
+        $hydrator->patch($address, ['street' => 'New Street']);
+    }
+
+    /**
+     * @return void
+     */
+    public function testExtractPropagatesUninitializedPropertyError(): void
+    {
+        $hydrator = $this->getHydrator();
+        $dto = new UninitializedDto();
+
+        $this->expectException(\Error::class);
+        $hydrator->extract($dto);
+    }
+
+    /**
+     * @return void
+     */
+    public function testHydratePropagatesNestedCompilationException(): void
+    {
+        $hydrator = $this->getHydrator();
+
         try {
-            $hydrator->patch($address, ['street' => 'New Street']);
-            self::fail('Expected HydrationException to be thrown');
-        } catch (HydrationException $e) {
-            self::assertArrayHasKey('patch', $e->errors);
-            self::assertInstanceOf(\Error::class, $e->getPrevious());
+            $hydrator->hydrate(['nested' => ['secret' => 'x']], ParentWithUncompilableNestedDto::class);
+            self::fail('Expected CompilationException to be thrown for nested DTO');
+        } catch (CompilationException $e) {
+            self::assertSame(UncompilableNestedDto::class, $e->className);
+        }
+
+        try {
+            $hydrator->hydrate(['items' => [['secret' => 'x']]], ParentWithUncompilableNestedDto::class);
+            self::fail('Expected CompilationException to be thrown for collection item DTO');
+        } catch (CompilationException $e) {
+            self::assertSame(UncompilableNestedDto::class, $e->className);
         }
     }
 
     /**
      * @return void
      */
-    public function testExtractWrapsRuntimeErrorInHydrationException(): void
+    public function testPatchPropagatesNestedCompilationException(): void
     {
         $hydrator = $this->getHydrator();
-        $dto = new UninitializedDto();
+        $parent = new ParentWithUncompilableNestedDto();
 
         try {
-            $hydrator->extract($dto);
-            self::fail('Expected HydrationException to be thrown');
+            $hydrator->patch($parent, ['nested' => ['secret' => 'x']]);
+            self::fail('Expected CompilationException to be thrown');
+        } catch (CompilationException $e) {
+            self::assertSame(UncompilableNestedDto::class, $e->className);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testExtractPropagatesNestedCompilationException(): void
+    {
+        $hydrator = $this->getHydrator();
+        $parent = new ParentWithUncompilableNestedDto(nested: new UncompilableNestedDto('x'));
+
+        try {
+            $hydrator->extract($parent);
+            self::fail('Expected CompilationException to be thrown');
+        } catch (CompilationException $e) {
+            self::assertSame(UncompilableNestedDto::class, $e->className);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testNullablePropertyPipelineReturningNullInHydrateAndPatch(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        $hydratedNull = $hydrator->hydrate(['nickname' => '   '], NullablePipelineDto::class);
+        self::assertNull($hydratedNull->nickname);
+
+        $hydratedValue = $hydrator->hydrate(['nickname' => '  Alice  '], NullablePipelineDto::class);
+        self::assertSame('Alice', $hydratedValue->nickname);
+
+        $patchedNull = $hydrator->patch($hydratedValue, ['nickname' => '   ']);
+        self::assertNull($patchedNull->nickname);
+    }
+
+    /**
+     * @return void
+     */
+    public function testDateFormatRejectsInvalidCalendarDateRollover(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        try {
+            $hydrator->hydrate(
+                [
+                    'occurredAt' => '2025-05-01T12:00:00+00:00',
+                    'scheduledOn' => '2025-02-31',
+                    'flexibleDate' => '2025-05-03T15:30:00+00:00',
+                ],
+                DateTimeInterfaceDto::class,
+            );
+            self::fail('Expected HydrationException to be thrown for rolled-over calendar date');
         } catch (HydrationException $e) {
-            self::assertArrayHasKey('extract', $e->errors);
-            self::assertInstanceOf(\Error::class, $e->getPrevious());
+            self::assertSame(['scheduledOn'], array_keys($e->errors));
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testUnionDateTimeDoesNotCoerceRelativeWordsOrInvalidDates(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        foreach (['now', 'May', 'EST', '2025-02-31'] as $value) {
+            $result = $hydrator->hydrate(
+                [
+                    'occurredAt' => '2025-05-01T12:00:00+00:00',
+                    'scheduledOn' => '2025-05-02',
+                    'flexibleDate' => $value,
+                ],
+                DateTimeInterfaceDto::class,
+            );
+
+            self::assertSame($value, $result->flexibleDate);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testHydrateNonPublicConstructorThrowsCompilationException(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        try {
+            $hydrator->hydrate(['value' => 'test'], PrivateCtorFixture::class);
+            self::fail('Expected CompilationException to be thrown');
+        } catch (CompilationException $e) {
+            self::assertSame(PrivateCtorFixture::class, $e->className);
+            self::assertInstanceOf(\InvalidArgumentException::class, $e->getPrevious());
         }
     }
 

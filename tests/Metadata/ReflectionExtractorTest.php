@@ -10,6 +10,7 @@ use Jentry\Hydrator\Tests\Fixture\Address;
 use Jentry\Hydrator\Tests\Fixture\InnerNestedTrait;
 use Jentry\Hydrator\Tests\Fixture\NestedTraitDto;
 use Jentry\Hydrator\Tests\Fixture\OuterNestedTrait;
+use Jentry\Hydrator\Tests\Fixture\PrivateCtorFixture;
 use Jentry\Hydrator\Tests\Fixture\SelfParentBaseDto;
 use Jentry\Hydrator\Tests\Fixture\SelfParentChildDto;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -219,5 +220,15 @@ final class ReflectionExtractorTest extends TestCase
         self::assertArrayHasKey('id', $blueprint->properties);
         self::assertTrue($blueprint->properties['id']->inConstructor);
         self::assertArrayNotHasKey('secret', $blueprint->properties);
+    }
+
+    public function testRejectsClassWithNonPublicConstructor(): void
+    {
+        $extractor = new ReflectionExtractor();
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('must have a public constructor');
+
+        $extractor->extract(PrivateCtorFixture::class);
     }
 }

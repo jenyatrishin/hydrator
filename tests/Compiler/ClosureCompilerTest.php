@@ -243,7 +243,7 @@ final class ClosureCompilerTest extends TestCase
             $code,
         );
         self::assertStringContainsString(
-            "if (\$val instanceof \\DateTimeInterface) {\n                \$v_scheduledOn = \$val;\n            } elseif (\\is_string(\$val)) {\n                \$dt = \\DateTimeImmutable::createFromFormat('!Y-m-d', \$val);",
+            "if (\$val instanceof \\DateTimeInterface) {\n                \$v_scheduledOn = \$val;\n            } elseif (\\is_string(\$val)) {\n                \$dt = \\DateTimeImmutable::createFromFormat('!Y-m-d', \$val);\n                \$dtErrors = \\DateTimeImmutable::getLastErrors();",
             $code,
         );
         self::assertStringContainsString(
@@ -251,9 +251,14 @@ final class ClosureCompilerTest extends TestCase
             $code,
         );
         self::assertStringContainsString(
-            '$v_flexibleDate = new \DateTimeImmutable($val);',
+            '$dt = new \DateTimeImmutable($val);',
             $code,
         );
+        self::assertStringContainsString(
+            '$v_flexibleDate = $dt;',
+            $code,
+        );
+        self::assertStringNotContainsString('strtotime', $code);
     }
 
     public function testCompileValidatesUnitEnumInterfacesObjectAndIterable(): void
@@ -351,7 +356,7 @@ final class ClosureCompilerTest extends TestCase
         $code = $compiler->compile($blueprint);
 
         self::assertStringContainsString(
-            "elseif (!\$matched_formattedDate && \\is_string(\$val) && (false !== (\$dt = \\DateTimeImmutable::createFromFormat('!Y-m-d', \$val))))",
+            "elseif (!\$matched_formattedDate && \\is_string(\$val) && (false !== (\$dt = \\DateTimeImmutable::createFromFormat('!Y-m-d', \$val)))) {\n                \$dtErrors = \\DateTimeImmutable::getLastErrors();",
             $code,
         );
         self::assertStringNotContainsString('strtotime', $code);
@@ -481,5 +486,55 @@ final class ClosureCompilerTest extends TestCase
 
         self::assertStringNotContainsString("Property street cannot be null", $code);
         self::assertStringContainsString("Property plain cannot be null", $code);
+    }
+
+    public function testCompileRethrowsCompilationExceptionAndDoesNotCatchGenericThrowable(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'street' => new PropertyBlueprint(
+                    name: 'street',
+                    sourceKey: 'street',
+                    types: [new TypeCandidate('string', true)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString('use Jentry\Hydrator\Exception\CompilationException;', $code);
+        self::assertStringContainsString('catch (CompilationException $e) {', $code);
+        self::assertStringContainsString('catch (\TypeError|\ValueError|\Exception $e) {', $code);
+        self::assertStringNotContainsString('catch (\Throwable', $code);
+    }
+
+    public function testCompileAllowsPostPipelineNullForNullableProperty(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'street' => new PropertyBlueprint(
+                    name: 'street',
+                    sourceKey: 'street',
+                    types: [new TypeCandidate('string', true)],
+                    allowsNull: true,
+                    hasDefault: true,
+                    defaultValue: null,
+                    inConstructor: true,
+                    pipeline: static function (string $value): ?string { return trim($value) === '' ? null : trim($value); },
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString("if (\$val === null) {\n                    \$v_street = null;\n                } else {", $code);
     }
 }

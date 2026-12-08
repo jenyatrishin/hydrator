@@ -72,7 +72,7 @@ final readonly class PropertyBlueprint
             if (
                 !class_exists($normalizedCollectionOf)
                 || enum_exists($normalizedCollectionOf)
-                || (new ReflectionClass($normalizedCollectionOf))->isAbstract()
+                || !(new ReflectionClass($normalizedCollectionOf))->isInstantiable()
             ) {
                 throw new InvalidArgumentException(
                     sprintf('PropertyBlueprint::$collectionOf class "%s" must be an existing instantiable DTO class name.', $this->collectionOf),
