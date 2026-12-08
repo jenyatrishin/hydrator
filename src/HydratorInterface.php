@@ -21,6 +21,17 @@ interface HydratorInterface
 
     /**
      * @template T of object
+     * @template TKey of array-key
+     * @param iterable<TKey, array<string, mixed>> $data
+     * @param class-string<T> $className
+     * @return \Generator<TKey, T>
+     * @throws CompilationException
+     * @throws HydrationException
+     */
+    public function hydrateMultiple(iterable $data, string $className): \Generator;
+
+    /**
+     * @template T of object
      * @param T $dto
      * @param array<string, mixed> $changes
      * @return T

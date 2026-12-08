@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator;
 
+use Closure;
 use Exception;
 use Jentry\Hydrator\Compiler\ClosureCompiler;
 use Jentry\Hydrator\Compiler\FileCache;
@@ -56,6 +57,54 @@ final readonly class Hydrator implements HydratorInterface
             throw $e;
         } catch (Exception $e) {
             throw new HydrationException(['hydrate' => $e->getMessage()], $e);
+        }
+    }
+
+    /**
+     * @template T of object
+     * @template TKey of array-key
+     * @param iterable<TKey, array<string, mixed>> $data
+     * @param class-string<T> $className
+     * @return \Generator<TKey, T>
+     * @throws CompilationException
+     * @throws HydrationException
+     */
+    public function hydrateMultiple(iterable $data, string $className): \Generator
+    {
+        $entry = $this->getCompiledEntry($className);
+
+        /** @var \Generator<TKey, T> $generator */
+        $generator = $this->doHydrateMultiple($data, $entry['hydrator']);
+
+        return $generator;
+    }
+
+    /**
+     * @template TKey of array-key
+     * @param iterable<TKey, array<string, mixed>> $data
+     * @param Closure(array<string, mixed>, Hydrator): object $hydrator
+     * @return \Generator<TKey, object>
+     * @throws CompilationException
+     * @throws HydrationException
+     */
+    private function doHydrateMultiple(iterable $data, Closure $hydrator): \Generator
+    {
+        foreach ($data as $key => $entityData) {
+            try {
+                $res = $hydrator($entityData, $this);
+            } catch (CompilationException $e) {
+                throw $e;
+            } catch (HydrationException $e) {
+                $prefixed = [];
+                foreach ($e->errors as $path => $msg) {
+                    $prefixed["[{$key}].{$path}"] = $msg;
+                }
+                throw new HydrationException($prefixed, $e);
+            } catch (Exception $e) {
+                throw new HydrationException(["[{$key}].hydrate" => $e->getMessage()], $e);
+            }
+
+            yield $key => $res;
         }
     }
 
