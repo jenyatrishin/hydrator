@@ -13,6 +13,7 @@ use Jentry\Hydrator\Tests\Fixture\PrivateCtorFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use SensitiveParameter;
 
 #[CoversClass(ClosureCodeExtractor::class)]
 final class ClosureCodeExtractorTest extends TestCase
@@ -20,6 +21,7 @@ final class ClosureCodeExtractorTest extends TestCase
     private const string PRIVATE_SUFFIX = '_secret';
     private static string $privatePrefix = 'secret_';
     private string $privateField = 'hidden';
+    public private(set) string $privateSetField = 'locked';
 
     public static function normalizeSample(string $value): string
     {
@@ -520,5 +522,41 @@ line", pipeline: static function (string $v): string { return trim($v); });
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessageIsOrContains('Non-public property');
         $extractor->extract($closure);
+    }
+
+    public function testResolvesSecondAttributeInMultiAttributeListAsClassName(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (#[SensitiveParameter, MapFrom(source: 'x')] string $v): string {
+            return $v;
+        };
+
+        $code = $extractor->extract($closure);
+
+        self::assertStringContainsString('#[\SensitiveParameter, \Jentry\Hydrator\Attribute\MapFrom(source: \'x\')]', $code);
+    }
+
+    public function testRejectsMutationOfPrivateSetPropertyInClosure(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $closure = static function (ClosureCodeExtractorTest $target): string {
+            $target->privateSetField = 'mutated';
+            return $target->privateSetField;
+        };
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('non-public set visibility');
+        $extractor->extract($closure);
+    }
+
+    public function testReportsDisambiguationErrorForMultiplePositionalClosuresOnSameLine(): void
+    {
+        $extractor = new ClosureCodeExtractor();
+        $attr = new MapFrom('name', static function (string $v): string { return trim($v); }, static function (string $v): string { return strtoupper($v); });
+        self::assertNotNull($attr->pipeline);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageIsOrContains('Multiple positional closures');
+        $extractor->extract($attr->pipeline, 'pipeline');
     }
 }

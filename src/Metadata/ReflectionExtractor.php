@@ -43,6 +43,25 @@ final class ReflectionExtractor
     }
 
     /**
+     * Evict a class blueprint from the in-memory reflection cache.
+     *
+     * @param class-string $className
+     */
+    public function invalidate(string $className): void
+    {
+        $normalizedClassName = ltrim($className, '\\');
+        unset($this->memoryCache[$normalizedClassName]);
+    }
+
+    /**
+     * Clear all cached blueprints from memory.
+     */
+    public function clearCache(): void
+    {
+        $this->memoryCache = [];
+    }
+
+    /**
      * @template T of object
      * @param class-string<T> $className
      * @return ClassBlueprint<T>
@@ -72,15 +91,12 @@ final class ReflectionExtractor
 
             $name = $prop->getName();
             $param = $constructorParams[$name] ?? null;
-
-            if ($param === null && ($prop->isPrivateSet() || $prop->isProtectedSet())) {
-                continue;
-            }
+            $hydratable = $param !== null || (!$prop->isPrivateSet() && !$prop->isProtectedSet());
 
             $attr = ($prop->getAttributes(MapFrom::class)[0] ?? $param?->getAttributes(MapFrom::class)[0] ?? null)
                 ?->newInstance();
 
-            $type = $prop->getType();
+            $propType = $prop->getType();
 
             if ($param instanceof ReflectionParameter) {
                 $hasDefault = $param->isDefaultValueAvailable();
@@ -90,11 +106,13 @@ final class ReflectionExtractor
                 $defaultValue = $hasDefault ? $prop->getDefaultValue() : null;
             }
 
+            [$types, $allowsNull] = $this->resolvePropertyTypes($propType, $param, $prop, $refClass);
+
             $properties[$name] = new PropertyBlueprint(
                 name: $name,
                 sourceKey: $attr->source ?? $name,
-                types: $this->extractTypes($type, $prop, $refClass),
-                allowsNull: $type?->allowsNull() ?? true,
+                types: $types,
+                allowsNull: $allowsNull,
                 hasDefault: $hasDefault,
                 defaultValue: $defaultValue,
                 inConstructor: $param !== null,
@@ -102,7 +120,8 @@ final class ReflectionExtractor
                 normalize: $attr?->normalize,
                 collectionOf: $attr?->collectionOf,
                 dateFormat: $attr?->dateFormat,
-                ignoreExtract: $attr->ignoreExtract ?? false
+                ignoreExtract: $attr->ignoreExtract ?? false,
+                hydratable: $hydratable,
             );
         }
 
@@ -174,6 +193,59 @@ final class ReflectionExtractor
         foreach ($trait->getTraits() as $nestedTrait) {
             $this->collectTraitSourceFiles($nestedTrait, $files, $visitedTraits);
         }
+    }
+
+    /**
+     * Resolve effective hydration/validation types and nullability, tightening
+     * against a non-promoted constructor parameter when it declares a narrower type.
+     *
+     * @param ReflectionType|null $propType
+     * @param ReflectionParameter|null $param
+     * @param ReflectionProperty $prop
+     * @param ReflectionClass<object> $refClass
+     * @return array{0: list<TypeCandidate>, 1: bool}
+     * @throws InvalidArgumentException
+     */
+    private function resolvePropertyTypes(
+        ?ReflectionType $propType,
+        ?ReflectionParameter $param,
+        ReflectionProperty $prop,
+        ReflectionClass $refClass,
+    ): array {
+        $propTypes = $this->extractTypes($propType, $prop, $refClass);
+        $allowsNull = $propType?->allowsNull() ?? true;
+
+        if (!$param instanceof ReflectionParameter || $param->isPromoted()) {
+            return [$propTypes, $allowsNull];
+        }
+
+        $paramType = $param->getType();
+        if ($paramType === null) {
+            return [$propTypes, $allowsNull];
+        }
+
+        $paramTypes = $this->extractTypes($paramType, $prop, $refClass);
+        $allowsNull = $allowsNull && $paramType->allowsNull();
+
+        if ($propTypes === []) {
+            return [$paramTypes, $allowsNull];
+        }
+
+        if ($paramTypes === []) {
+            return [$propTypes, $allowsNull];
+        }
+
+        $paramTypeNames = [];
+        foreach ($paramTypes as $candidate) {
+            $paramTypeNames[strtolower($candidate->name)] = true;
+        }
+
+        $intersection = array_values(array_filter(
+            $propTypes,
+            static fn(TypeCandidate $candidate): bool => isset($paramTypeNames[strtolower($candidate->name)]),
+        ));
+
+        return [$intersection !== [] ? $intersection : $paramTypes, $allowsNull];
     }
 
     /**

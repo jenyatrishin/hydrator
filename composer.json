@@ -3,9 +3,10 @@
     "description": "Fast PHP hydrator",
     "type": "library",
     "license": "MIT",
-    "version": "0.0.1",
     "require": {
-        "php": ">=8.6"
+        "php": ">=8.5",
+        "ext-json": "*",
+        "ext-tokenizer": "*"
     },
     "autoload": {
       "psr-4": {

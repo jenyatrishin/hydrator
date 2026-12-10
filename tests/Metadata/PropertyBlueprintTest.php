@@ -49,6 +49,24 @@ final class PropertyBlueprintTest extends TestCase
         self::assertNull($prop->collectionOf);
         self::assertSame('Y-m-d', $prop->dateFormat);
         self::assertFalse($prop->ignoreExtract);
+        self::assertTrue($prop->hydratable);
+    }
+
+    public function testSupportsNonHydratableBlueprintConstruction(): void
+    {
+        $prop = new PropertyBlueprint(
+            name: 'computed',
+            sourceKey: 'computed',
+            types: [new TypeCandidate('string', true)],
+            allowsNull: false,
+            hasDefault: false,
+            defaultValue: null,
+            inConstructor: false,
+            hydratable: false,
+        );
+
+        self::assertFalse($prop->hydratable);
+        self::assertFalse($prop->ignoreExtract);
     }
 
     public function testValidCollectionOfConstruction(): void
@@ -252,5 +270,50 @@ final class PropertyBlueprintTest extends TestCase
             collectionOf: Address::class,
             dateFormat: 'Y-m-d',
         );
+    }
+
+    public function testRejectsCollectionOfOnIncompatiblePropertyType(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageIsOrContains('accept array or iterable');
+
+        new PropertyBlueprint(
+            name: 'items',
+            sourceKey: 'items',
+            types: [new TypeCandidate('string', true)],
+            allowsNull: false,
+            hasDefault: false,
+            defaultValue: null,
+            inConstructor: true,
+            collectionOf: Address::class,
+        );
+    }
+
+    public function testAllowsCollectionOfOnUntypedOrIterableProperty(): void
+    {
+        $untyped = new PropertyBlueprint(
+            name: 'items',
+            sourceKey: 'items',
+            types: [],
+            allowsNull: true,
+            hasDefault: false,
+            defaultValue: null,
+            inConstructor: true,
+            collectionOf: Address::class,
+        );
+
+        $iterable = new PropertyBlueprint(
+            name: 'otherItems',
+            sourceKey: 'otherItems',
+            types: [new TypeCandidate('iterable', true)],
+            allowsNull: false,
+            hasDefault: false,
+            defaultValue: null,
+            inConstructor: true,
+            collectionOf: Address::class,
+        );
+
+        self::assertSame(Address::class, $untyped->collectionOf);
+        self::assertSame(Address::class, $iterable->collectionOf);
     }
 }

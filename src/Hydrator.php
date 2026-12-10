@@ -3,22 +3,33 @@ declare(strict_types=1);
 
 namespace Jentry\Hydrator;
 
+use BackedEnum;
 use Closure;
+use DateTimeInterface;
 use Exception;
+use Fiber;
 use Jentry\Hydrator\Compiler\ClosureCompiler;
 use Jentry\Hydrator\Compiler\FileCache;
 use Jentry\Hydrator\Exception\CompilationException;
 use Jentry\Hydrator\Exception\HydrationException;
 use Jentry\Hydrator\Metadata\ReflectionExtractor;
 use JsonException;
+use ReflectionClass;
 use RuntimeException;
 use Throwable;
+use TypeError;
+use UnitEnum;
 
 /**
  * @phpstan-import-type CompiledEntry from FileCache
  */
-final readonly class Hydrator implements HydratorInterface
+final class Hydrator implements HydratorInterface
 {
+    private const int MAX_EXTRACT_DEPTH = 512;
+
+    /** @var array<string, array<int, true>> */
+    private static array $extractStacks = [];
+
     private FileCache $cache;
 
     /**
@@ -100,7 +111,7 @@ final readonly class Hydrator implements HydratorInterface
                     $prefixed["[{$key}].{$path}"] = $msg;
                 }
                 throw new HydrationException($prefixed, $e);
-            } catch (Exception $e) {
+            } catch (Exception|TypeError $e) {
                 throw new HydrationException(["[{$key}].hydrate" => $e->getMessage()], $e);
             }
 
@@ -144,13 +155,73 @@ final readonly class Hydrator implements HydratorInterface
     {
         $entry = $this->getCompiledEntry($dto::class);
 
+        $fiber = Fiber::getCurrent();
+        $scopeKey = spl_object_id($this) . ':' . ($fiber !== null ? spl_object_id($fiber) : 0);
+        $objectId = spl_object_id($dto);
+
+        if (isset(self::$extractStacks[$scopeKey][$objectId])) {
+            throw new HydrationException([
+                'extract' => sprintf('Circular reference detected while extracting "%s".', $dto::class),
+            ]);
+        }
+
+        if (isset(self::$extractStacks[$scopeKey]) && count(self::$extractStacks[$scopeKey]) >= self::MAX_EXTRACT_DEPTH) {
+            throw new HydrationException([
+                'extract' => sprintf(
+                    'Maximum extraction depth of %d exceeded while extracting "%s".',
+                    self::MAX_EXTRACT_DEPTH,
+                    $dto::class,
+                ),
+            ]);
+        }
+
+        self::$extractStacks[$scopeKey][$objectId] = true;
+
         try {
             return ($entry['extractor'])($dto, $this);
         } catch (CompilationException|HydrationException $e) {
             throw $e;
         } catch (Exception $e) {
             throw new HydrationException(['extract' => $e->getMessage()], $e);
+        } finally {
+            unset(self::$extractStacks[$scopeKey][$objectId]);
+            if (isset(self::$extractStacks[$scopeKey]) && self::$extractStacks[$scopeKey] === []) {
+                unset(self::$extractStacks[$scopeKey]);
+            }
         }
+    }
+
+    /**
+     * Dynamically extract a runtime value for untyped, mixed, or object-typed properties.
+     *
+     * @param mixed $value
+     * @param non-empty-string|null $dateFormat
+     * @return mixed
+     * @throws CompilationException
+     * @throws HydrationException
+     */
+    public function extractValue(mixed $value, ?string $dateFormat = null): mixed
+    {
+        if ($value instanceof BackedEnum) {
+            return $value->value;
+        }
+
+        if ($value instanceof UnitEnum) {
+            return $value->name;
+        }
+
+        if ($value instanceof DateTimeInterface) {
+            return $value->format($dateFormat ?? DateTimeInterface::ATOM);
+        }
+
+        if (is_object($value)) {
+            $ref = new ReflectionClass($value);
+            if (!$ref->isInternal()) {
+                return $this->extract($value);
+            }
+        }
+
+        return $value;
     }
 
     /**
@@ -174,14 +245,57 @@ final readonly class Hydrator implements HydratorInterface
     }
 
     /**
-     * Pre-compile and cache closures for a DTO class.
+     * Pre-compile and cache closures for a DTO class and its nested DTO dependencies.
      *
      * @param class-string $className
      * @throws CompilationException
      */
     public function warmup(string $className): void
     {
-        $this->getCompiledEntry($className);
+        /** @var array<string, true> $visited */
+        $visited = [];
+        $this->doWarmup($className, $visited);
+    }
+
+    /**
+     * @param class-string $className
+     * @param array<string, true> $visited
+     * @throws CompilationException
+     */
+    private function doWarmup(string $className, array &$visited): void
+    {
+        $normalizedClass = strtolower(ltrim($className, '\\'));
+        if (isset($visited[$normalizedClass])) {
+            return;
+        }
+        $visited[$normalizedClass] = true;
+
+        try {
+            $blueprint = $this->extractor->extract($className);
+            $this->cache->getOrCompile(
+                $className,
+                fn(): string => $this->compiler->compile($blueprint),
+            );
+        } catch (Throwable $e) {
+            throw new CompilationException($className, $e->getMessage(), $e);
+        }
+
+        foreach ($blueprint->properties as $property) {
+            if (!$property->hydratable && $property->ignoreExtract) {
+                continue;
+            }
+
+            if ($property->collectionOf !== null) {
+                $this->doWarmup($property->collectionOf, $visited);
+                continue;
+            }
+
+            foreach ($property->types as $type) {
+                if ($type->isDto() && class_exists($type->name) && !(new ReflectionClass($type->name))->isAbstract()) {
+                    $this->doWarmup($type->name, $visited);
+                }
+            }
+        }
     }
 
     /**
@@ -194,7 +308,10 @@ final readonly class Hydrator implements HydratorInterface
         try {
             return $this->cache->getOrCompile(
                 $className,
-                fn(): string => $this->compiler->compile($this->extractor->extract($className)),
+                function () use ($className): string {
+                    $this->extractor->invalidate($className);
+                    return $this->compiler->compile($this->extractor->extract($className));
+                },
             );
         } catch (Throwable $e) {
             throw new CompilationException($className, $e->getMessage(), $e);

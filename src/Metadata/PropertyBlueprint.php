@@ -24,6 +24,7 @@ final readonly class PropertyBlueprint
      * @param class-string|null $collectionOf
      * @param non-empty-string|null $dateFormat
      * @param bool $ignoreExtract
+     * @param bool $hydratable Whether the property can be hydrated/patched from input data
      *
      * @throws InvalidArgumentException
      */
@@ -40,6 +41,7 @@ final readonly class PropertyBlueprint
         public ?string $collectionOf = null,
         public ?string $dateFormat = null,
         public bool $ignoreExtract = false,
+        public bool $hydratable = true,
     ) {
         if (preg_match(self::IDENTIFIER_PATTERN, $this->name) !== 1) {
             throw new InvalidArgumentException(
@@ -78,6 +80,12 @@ final readonly class PropertyBlueprint
                     sprintf('PropertyBlueprint::$collectionOf class "%s" must be an existing instantiable DTO class name.', $this->collectionOf),
                 );
             }
+
+            if ($this->types !== [] && !$this->acceptsArrayType()) {
+                throw new InvalidArgumentException(
+                    sprintf('PropertyBlueprint::$collectionOf requires property "%s" to accept array or iterable.', $this->name),
+                );
+            }
         }
 
         if ($this->ignoreExtract && $this->normalize !== null) {
@@ -87,5 +95,16 @@ final readonly class PropertyBlueprint
         if ($this->collectionOf !== null && $this->dateFormat !== null) {
             throw new InvalidArgumentException('PropertyBlueprint::$collectionOf cannot be combined with $dateFormat.');
         }
+    }
+
+    private function acceptsArrayType(): bool
+    {
+        foreach ($this->types as $type) {
+            if ($type->isBuiltin && in_array($type->name, ['array', 'iterable', 'mixed'], true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

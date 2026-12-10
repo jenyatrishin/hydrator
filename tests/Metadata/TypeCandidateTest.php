@@ -8,8 +8,10 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use Jentry\Hydrator\Metadata\TypeCandidate;
-use Jentry\Hydrator\Tests\Fixture\AddressType;
+use Jentry\Hydrator\Tests\Fixture\AbstractDto;
 use Jentry\Hydrator\Tests\Fixture\Address;
+use Jentry\Hydrator\Tests\Fixture\AddressType;
+use Jentry\Hydrator\Tests\Fixture\PrivateCtorFixture;
 use Jentry\Hydrator\Tests\Fixture\UnitStatus;
 
 #[CoversClass(TypeCandidate::class)]
@@ -68,6 +70,14 @@ class TypeCandidateTest extends TestCase
         yield 'unit enum type' => [UnitStatus::class, false, false, false, 70];
 
         yield 'dto type' => [Address::class, false, false, true, 30];
+
+        yield 'abstract class is not dto' => [AbstractDto::class, false, false, false, 70];
+
+        yield 'private ctor class is not dto' => [PrivateCtorFixture::class, false, false, false, 70];
+
+        yield 'internal stdClass is not dto' => [\stdClass::class, false, false, false, 70];
+
+        yield 'internal DateTimeZone is not dto' => [\DateTimeZone::class, false, false, false, 70];
     }
 
     /**

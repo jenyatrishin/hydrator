@@ -141,7 +141,7 @@ final class ReflectionExtractorTest extends TestCase
         self::assertSame('default', $blueprint->properties['nonPromoted']->defaultValue);
     }
 
-    public function testSkipsVirtualHookedAndNonPromotedAsymmetricVisibilityProperties(): void
+    public function testSkipsVirtualHookedAndMarksNonPromotedAsymmetricVisibilityPropertiesNonHydratable(): void
     {
         $dto = new class ('Ada', 'Lovelace') {
             public private(set) string $privateSetNonPromoted = 'internal';
@@ -163,9 +163,30 @@ final class ReflectionExtractorTest extends TestCase
         self::assertArrayHasKey('firstName', $blueprint->properties);
         self::assertArrayHasKey('lastName', $blueprint->properties);
         self::assertArrayHasKey('writableNonPromoted', $blueprint->properties);
-        self::assertArrayNotHasKey('privateSetNonPromoted', $blueprint->properties);
-        self::assertArrayNotHasKey('protectedSetNonPromoted', $blueprint->properties);
+        self::assertArrayHasKey('privateSetNonPromoted', $blueprint->properties);
+        self::assertArrayHasKey('protectedSetNonPromoted', $blueprint->properties);
         self::assertArrayNotHasKey('fullName', $blueprint->properties);
+
+        self::assertTrue($blueprint->properties['firstName']->hydratable);
+        self::assertTrue($blueprint->properties['lastName']->hydratable);
+        self::assertTrue($blueprint->properties['writableNonPromoted']->hydratable);
+        self::assertFalse($blueprint->properties['privateSetNonPromoted']->hydratable);
+        self::assertFalse($blueprint->properties['protectedSetNonPromoted']->hydratable);
+    }
+
+    public function testInvalidateAndClearCacheEvictMemoryCache(): void
+    {
+        $extractor = new ReflectionExtractor();
+        $first = $extractor->extract(Address::class);
+        self::assertSame($first, $extractor->extract(Address::class));
+
+        $extractor->invalidate(Address::class);
+        $second = $extractor->extract(Address::class);
+        self::assertNotSame($first, $second);
+
+        $extractor->clearCache();
+        $third = $extractor->extract(Address::class);
+        self::assertNotSame($second, $third);
     }
 
     public function testNormalizesLeadingBackslashInMemoryCache(): void
@@ -230,5 +251,30 @@ final class ReflectionExtractorTest extends TestCase
         $this->expectExceptionMessageIsOrContains('must have a public constructor');
 
         $extractor->extract(PrivateCtorFixture::class);
+    }
+
+    public function testTightensPropertyTypeAgainstNarrowerConstructorParameter(): void
+    {
+        $dto = new class (1, 2) {
+            public mixed $mixedProp;
+            public int|string $wideProp;
+
+            public function __construct(int $mixedProp, int $wideProp)
+            {
+                $this->mixedProp = $mixedProp;
+                $this->wideProp = $wideProp;
+            }
+        };
+
+        $extractor = new ReflectionExtractor();
+        $blueprint = $extractor->extract($dto::class);
+
+        self::assertCount(1, $blueprint->properties['mixedProp']->types);
+        self::assertSame('int', $blueprint->properties['mixedProp']->types[0]->name);
+        self::assertFalse($blueprint->properties['mixedProp']->allowsNull);
+
+        self::assertCount(1, $blueprint->properties['wideProp']->types);
+        self::assertSame('int', $blueprint->properties['wideProp']->types[0]->name);
+        self::assertFalse($blueprint->properties['wideProp']->allowsNull);
     }
 }

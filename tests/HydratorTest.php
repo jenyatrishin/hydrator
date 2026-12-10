@@ -13,17 +13,24 @@ use Jentry\Hydrator\Tests\Fixture\{
     CustomerAddress,
     CustomerName,
     CustomerProfileDto,
+    CyclicNodeDto,
     DateTimeInterfaceDto,
+    DynamicExtractDto,
     EnumUnionDto,
+    FailingCloneDto,
     NonPromotedDto,
     NullablePipelineDto,
+    ObjectDefaultDto,
     ParentWithUncompilableNestedDto,
     Priority,
     PrivateCtorFixture,
+    ReadonlyComputedDto,
+    SelfParentBaseDto,
     TestCustomerDto,
     UncompilableNestedDto,
     UninitializedDto,
     UnionExtractDto,
+    UnitStatus,
 };
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -668,6 +675,172 @@ class HydratorTest extends TestCase
     /**
      * @return void
      */
+    public function testWarmupRecursivelyPrecompilesNestedAndCollectionDtos(): void
+    {
+        $hydrator = $this->getHydrator(HydratorMode::PROD);
+        $hydrator->warmup(CustomerProfileDto::class);
+
+        $cacheFiles = glob($this->cacheDir . '/*.php');
+        if ($cacheFiles === false || count($cacheFiles) !== 2) {
+            self::fail('Expected two compiled cache files (CustomerProfileDto and Address) after recursive warmup');
+        }
+        sort($cacheFiles);
+
+        $inodesBefore = [];
+        foreach ($cacheFiles as $cacheFile) {
+            $inode = fileinode($cacheFile);
+            self::assertIsInt($inode);
+            $inodesBefore[$cacheFile] = $inode;
+        }
+
+        $secondHydrator = $this->getHydrator(HydratorMode::PROD);
+        $result = $secondHydrator->hydrate(
+            [
+                'id' => 1,
+                'name' => 'Alice',
+                'primary_address' => ['id' => 10, 'street' => 'Main St'],
+                'addresses' => [['id' => 11, 'street' => 'Oak Ave']],
+            ],
+            CustomerProfileDto::class,
+        );
+
+        $cacheFilesAfter = glob($this->cacheDir . '/*.php');
+        if ($cacheFilesAfter === false) {
+            self::fail('Failed to list cache files');
+        }
+        sort($cacheFilesAfter);
+
+        self::assertSame($cacheFiles, $cacheFilesAfter);
+        foreach ($cacheFiles as $cacheFile) {
+            clearstatcache(true, $cacheFile);
+            self::assertSame($inodesBefore[$cacheFile], fileinode($cacheFile));
+        }
+
+        self::assertEquals(
+            new CustomerProfileDto(
+                id: 1,
+                name: 'Alice',
+                primaryAddress: new Address(id: 10, street: 'Main St'),
+                addresses: [new Address(id: 11, street: 'Oak Ave')],
+            ),
+            $result,
+        );
+    }
+
+    /**
+     * @return void
+     */
+    public function testWarmupHandlesSelfReferentialDtoWithoutInfiniteRecursion(): void
+    {
+        $hydrator = $this->getHydrator(HydratorMode::PROD);
+        $hydrator->warmup(SelfParentBaseDto::class);
+
+        $cacheFiles = glob($this->cacheDir . '/*.php');
+        if ($cacheFiles === false || count($cacheFiles) !== 1) {
+            self::fail('Expected exactly one compiled cache file for self-referential DTO');
+        }
+
+        $result = $hydrator->hydrate(
+            ['baseSelf' => ['baseSelfOrString' => 'leaf']],
+            SelfParentBaseDto::class,
+        );
+
+        self::assertEquals(
+            new SelfParentBaseDto(baseSelf: new SelfParentBaseDto(baseSelfOrString: 'leaf')),
+            $result,
+        );
+    }
+
+    /**
+     * @return void
+     */
+    public function testWarmupPropagatesNestedCompilationException(): void
+    {
+        $hydrator = $this->getHydrator(HydratorMode::PROD);
+
+        try {
+            $hydrator->warmup(ParentWithUncompilableNestedDto::class);
+            self::fail('Expected CompilationException to be thrown for uncompilable nested DTO');
+        } catch (CompilationException $e) {
+            self::assertSame(UncompilableNestedDto::class, $e->className);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testProdModeWorksWithPrewarmedReadOnlyCacheDir(): void
+    {
+        $readOnlyDir = $this->cacheDir . '/prod_readonly';
+        mkdir($readOnlyDir, 0775);
+
+        try {
+            $builder = new Hydrator(new HydratorConfig($readOnlyDir, HydratorMode::PROD));
+            $builder->warmup(CustomerProfileDto::class);
+
+            chmod($readOnlyDir, 0555);
+            clearstatcache(true, $readOnlyDir);
+            if (is_writable($readOnlyDir)) {
+                self::markTestSkipped('Directory remains writable under current user privileges.');
+            }
+
+            $runtimeHydrator = new Hydrator(new HydratorConfig($readOnlyDir, HydratorMode::PROD));
+            $result = $runtimeHydrator->hydrate(
+                [
+                    'id' => 5,
+                    'name' => 'ReadOnly',
+                    'primary_address' => ['id' => 1, 'street' => 'Immutable Way'],
+                    'addresses' => [['id' => 2, 'street' => 'Container Blvd']],
+                ],
+                CustomerProfileDto::class,
+            );
+
+            self::assertEquals(
+                new CustomerProfileDto(
+                    id: 5,
+                    name: 'ReadOnly',
+                    primaryAddress: new Address(id: 1, street: 'Immutable Way'),
+                    addresses: [new Address(id: 2, street: 'Container Blvd')],
+                ),
+                $result,
+            );
+        } finally {
+            @chmod($readOnlyDir, 0775);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testProdModeFailsWithActionableErrorOnCacheMissInReadOnlyCacheDir(): void
+    {
+        $readOnlyDir = $this->cacheDir . '/prod_readonly_miss';
+        mkdir($readOnlyDir, 0555);
+
+        try {
+            clearstatcache(true, $readOnlyDir);
+            if (is_writable($readOnlyDir)) {
+                self::markTestSkipped('Directory remains writable under current user privileges.');
+            }
+
+            $runtimeHydrator = new Hydrator(new HydratorConfig($readOnlyDir, HydratorMode::PROD));
+
+            try {
+                $runtimeHydrator->hydrate(['first_name' => 'Jane', 'last_name' => 'Doe'], CustomerName::class);
+                self::fail('Expected CompilationException to be thrown on cache miss in read-only directory');
+            } catch (CompilationException $e) {
+                self::assertSame(CustomerName::class, $e->className);
+                self::assertStringContainsString('not writable', $e->getMessage());
+                self::assertStringContainsString('warmup()', $e->getMessage());
+            }
+        } finally {
+            @chmod($readOnlyDir, 0775);
+        }
+    }
+
+    /**
+     * @return void
+     */
     public function testAcceptsInjectedFileCache(): void
     {
         $injectedDir = $this->cacheDir . '/injected';
@@ -689,13 +862,67 @@ class HydratorTest extends TestCase
     /**
      * @return void
      */
-    public function testPatchPropagatesReadonlyVisibilityError(): void
+    public function testHydratorConfigDefaultsToProdMode(): void
+    {
+        $config = new HydratorConfig($this->cacheDir);
+
+        self::assertSame(HydratorMode::PROD, $config->mode);
+    }
+
+    /**
+     * @return void
+     */
+    public function testPatchWorksOnStandardReadonlyDtoWithoutPublicSet(): void
     {
         $hydrator = $this->getHydrator();
         $address = new Address(id: 1, street: 'Old Street');
 
+        $patched = $hydrator->patch($address, ['street' => 'New Street']);
+
+        self::assertNotSame($address, $patched);
+        self::assertSame('Old Street', $address->street);
+        self::assertSame(1, $patched->id);
+        self::assertSame('New Street', $patched->street);
+    }
+
+    /**
+     * @return void
+     */
+    public function testPatchPropagatesCloneError(): void
+    {
+        $hydrator = $this->getHydrator();
+        $dto = new FailingCloneDto(name: 'before');
+
         $this->expectException(\Error::class);
-        $hydrator->patch($address, ['street' => 'New Street']);
+        $this->expectExceptionMessageIsOrContains('Clone failed');
+
+        $hydrator->patch($dto, ['name' => 'after']);
+    }
+
+    /**
+     * @return void
+     */
+    public function testHydratePatchAndExtractNonPromotedReadonlyProperties(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        $dto = $hydrator->hydrate(['id' => 7, 'name' => 'Ada'], ReadonlyComputedDto::class);
+        self::assertInstanceOf(ReadonlyComputedDto::class, $dto);
+        self::assertSame(7, $dto->id);
+        self::assertSame('Ada', $dto->name);
+        self::assertSame('7:Ada', $dto->computedLabel);
+        self::assertSame('readonly-computed', $dto->kind);
+
+        self::assertSame([
+            'computed_label' => '7:Ada',
+            'kind' => 'readonly-computed',
+            'id' => 7,
+            'name' => 'Ada',
+        ], $hydrator->extract($dto));
+
+        $patched = $hydrator->patch($dto, ['name' => 'Grace', 'kind' => 'ignored']);
+        self::assertSame('Grace', $patched->name);
+        self::assertSame('readonly-computed', $patched->kind);
     }
 
     /**
@@ -856,6 +1083,114 @@ class HydratorTest extends TestCase
         $rehydrated = $hydrator->hydrate($extracted, TestCustomerDto::class);
 
         self::assertEquals($original, $rehydrated);
+    }
+
+    /**
+     * @return void
+     */
+    public function testSingleUnformattedDateTimeRejectsCalendarRollover(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        try {
+            $hydrator->hydrate(
+                [
+                    'occurredAt' => '2025-02-31',
+                    'scheduledOn' => '2025-05-02',
+                    'flexibleDate' => '2025-05-03T15:30:00+00:00',
+                ],
+                DateTimeInterfaceDto::class,
+            );
+            self::fail('Expected HydrationException to be thrown for rolled-over calendar date');
+        } catch (HydrationException $e) {
+            self::assertSame(['occurredAt'], array_keys($e->errors));
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testHydrateSupportsConstructorObjectDefault(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        $withDefault = $hydrator->hydrate(['id' => 1], ObjectDefaultDto::class);
+        self::assertInstanceOf(ObjectDefaultDto::class, $withDefault);
+        self::assertSame(1, $withDefault->id);
+        self::assertEquals(new \DateTimeImmutable('2025-01-01T00:00:00+00:00'), $withDefault->createdAt);
+
+        $withOverride = $hydrator->hydrate(
+            ['id' => 2, 'createdAt' => '2026-06-15T10:00:00+00:00'],
+            ObjectDefaultDto::class,
+        );
+        self::assertSame(2, $withOverride->id);
+        self::assertEquals(new \DateTimeImmutable('2026-06-15T10:00:00+00:00'), $withOverride->createdAt);
+    }
+
+    /**
+     * @return void
+     */
+    public function testExtractDetectsCircularReferenceAndAllowsSharedDagReferences(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        // Shared non-cyclic DAG node referenced twice must succeed
+        $leaf = new CyclicNodeDto('leaf');
+        $dag = new CyclicNodeDto('root', next: $leaf, sibling: $leaf);
+        self::assertSame([
+            'name' => 'root',
+            'next' => ['name' => 'leaf', 'next' => null, 'sibling' => null],
+            'sibling' => ['name' => 'leaf', 'next' => null, 'sibling' => null],
+        ], $hydrator->extract($dag));
+
+        // Direct cycle must throw HydrationException instead of overflowing stack
+        $a = new CyclicNodeDto('a');
+        $b = new CyclicNodeDto('b', next: $a);
+        $a->next = $b;
+
+        try {
+            $hydrator->extract($a);
+            self::fail('Expected HydrationException on circular reference');
+        } catch (HydrationException $e) {
+            self::assertArrayHasKey('extract', $e->errors);
+            self::assertStringContainsString('Circular reference', $e->errors['extract']);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    public function testExtractHandlesMixedObjectAndUnitEnumProperties(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        $dto = new DynamicExtractDto(
+            payload: new Address(id: 1, street: 'Main St'),
+            extra: new \DateTimeImmutable('2025-05-01T12:00:00+00:00'),
+            unitStatus: UnitStatus::ARCHIVED,
+        );
+
+        self::assertSame([
+            'payload' => ['id' => 1, 'street' => 'Main St'],
+            'extra' => '2025-05-01T12:00:00+00:00',
+            'unitStatus' => 'ARCHIVED',
+        ], $hydrator->extract($dto));
+    }
+
+    /**
+     * @return void
+     */
+    public function testHydrateMultipleWrapsNonArrayElementTypeErrorInHydrationException(): void
+    {
+        $hydrator = $this->getHydrator();
+
+        try {
+            // @phpstan-ignore-next-line
+            iterator_to_array($hydrator->hydrateMultiple([['id' => 1, 'street' => 'Ok'], 'not-an-array'], Address::class));
+            self::fail('Expected HydrationException to be thrown for non-array element');
+        } catch (HydrationException $e) {
+            self::assertSame(['[1].hydrate'], array_keys($e->errors));
+        }
     }
 
     /**

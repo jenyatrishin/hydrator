@@ -88,6 +88,15 @@ final readonly class JsonArrayStreamDecoder implements StreamDecoderInterface
             }
 
             if ($chunk === '') {
+                $meta = \stream_get_meta_data($stream);
+                if ($meta['timed_out']) {
+                    throw new RuntimeException('Stream read timed out.');
+                }
+
+                if (!$meta['blocked'] && !\feof($stream)) {
+                    throw new RuntimeException('Non-blocking stream returned no data before EOF.');
+                }
+
                 break;
             }
 

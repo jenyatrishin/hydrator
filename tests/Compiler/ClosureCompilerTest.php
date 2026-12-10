@@ -6,13 +6,13 @@ namespace Jentry\Hydrator\Tests\Compiler;
 use Countable;
 use DateTimeImmutable;
 use DateTimeInterface;
-use InvalidArgumentException;
 use Jentry\Hydrator\Compiler\ClosureCompiler;
 use Jentry\Hydrator\Metadata\ClassBlueprint;
 use Jentry\Hydrator\Metadata\PropertyBlueprint;
 use Jentry\Hydrator\Metadata\TypeCandidate;
 use Jentry\Hydrator\Tests\Fixture\Address;
 use Jentry\Hydrator\Tests\Fixture\AddressType;
+use Jentry\Hydrator\Tests\Fixture\CustomDateTimeInterface;
 use Jentry\Hydrator\Tests\Fixture\DateTimeInterfaceDto;
 use Jentry\Hydrator\Tests\Fixture\EnumUnionDto;
 use Jentry\Hydrator\Tests\Fixture\Priority;
@@ -399,7 +399,7 @@ final class ClosureCompilerTest extends TestCase
         );
     }
 
-    public function testCompileExportsUnitEnumDefaultAndRejectsObjectConstructorDefault(): void
+    public function testCompileExportsUnitEnumDefaultAndSupportsObjectConstructorDefault(): void
     {
         $compiler = new ClosureCompiler();
         $unitEnumBlueprint = new ClassBlueprint(
@@ -448,10 +448,9 @@ final class ClosureCompilerTest extends TestCase
             ],
         );
 
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessageIsOrContains('cannot be exported for AOT compilation');
-
-        $compiler->compile($objectDefaultBlueprint);
+        $objectDefaultCode = $compiler->compile($objectDefaultBlueprint);
+        self::assertStringContainsString('$ctorArgs = [];', $objectDefaultCode);
+        self::assertStringContainsString('new \Jentry\Hydrator\Tests\Fixture\Address(...$ctorArgs);', $objectDefaultCode);
     }
 
     public function testCompilePatchRunsPipelineOnNullForNonNullableProperty(): void
@@ -536,5 +535,168 @@ final class ClosureCompilerTest extends TestCase
         $code = $compiler->compile($blueprint);
 
         self::assertStringContainsString("if (\$val === null) {\n                    \$v_street = null;\n                } else {", $code);
+    }
+
+    public function testCompileSkipsNonHydratablePropertyInHydratorAndPatcherButIncludesInExtractor(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'id' => new PropertyBlueprint(
+                    name: 'id',
+                    sourceKey: 'id',
+                    types: [new TypeCandidate('int', true)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+                'computed' => new PropertyBlueprint(
+                    name: 'computed',
+                    sourceKey: 'computed_field',
+                    types: [new TypeCandidate('string', true)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: false,
+                    hydratable: false,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringNotContainsString('// --- Property: computed', $code);
+        self::assertStringNotContainsString('// --- Patch property: computed', $code);
+        self::assertStringContainsString("'computed_field' => \$dto->computed,", $code);
+    }
+
+    public function testCompileEmitsScopedPatchClonerForUserDefinedClassAndSkipsForInternalClass(): void
+    {
+        $compiler = new ClosureCompiler();
+
+        $userBlueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'street' => new PropertyBlueprint(
+                    name: 'street',
+                    sourceKey: 'street',
+                    types: [new TypeCandidate('string', true)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $userCode = $compiler->compile($userBlueprint);
+        self::assertStringContainsString('$__patchCloner = \Closure::bind(', $userCode);
+        self::assertStringContainsString('use ($__patchCloner)', $userCode);
+        self::assertStringContainsString('$__patchCloner($dto, $mutations)', $userCode);
+
+        $internalBlueprint = new ClassBlueprint(
+            className: \stdClass::class,
+            properties: [],
+        );
+
+        $internalCode = $compiler->compile($internalBlueprint);
+        self::assertStringNotContainsString('$__patchCloner', $internalCode);
+    }
+
+    public function testCompileNonInstantiableDateTimeSubInterfaceUsesInstanceofOnly(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'customDate' => new PropertyBlueprint(
+                    name: 'customDate',
+                    sourceKey: 'customDate',
+                    types: [new TypeCandidate(CustomDateTimeInterface::class, false)],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString('if (!($val instanceof \Jentry\Hydrator\Tests\Fixture\CustomDateTimeInterface))', $code);
+        self::assertStringNotContainsString('new \Jentry\Hydrator\Tests\Fixture\CustomDateTimeInterface', $code);
+    }
+
+    public function testCompileUnionDtoPreservesNestedHydrationErrors(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: UnionExtractDto::class,
+            properties: [
+                'location' => new PropertyBlueprint(
+                    name: 'location',
+                    sourceKey: 'location',
+                    types: [
+                        new TypeCandidate(Address::class, false),
+                        new TypeCandidate('string', true),
+                    ],
+                    allowsNull: false,
+                    hasDefault: false,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString('$unionErrors_location = [];', $code);
+        self::assertStringContainsString('catch (HydrationException $unionNested)', $code);
+        self::assertStringContainsString('$unionErrors_location[] = \'\\Jentry\\Hydrator\\Tests\\Fixture\\Address: \' . $unionNested->getMessage();', $code);
+    }
+
+    public function testCompileExtractHandlesMixedObjectAndUnitEnum(): void
+    {
+        $compiler = new ClosureCompiler();
+        $blueprint = new ClassBlueprint(
+            className: Address::class,
+            properties: [
+                'payload' => new PropertyBlueprint(
+                    name: 'payload',
+                    sourceKey: 'payload',
+                    types: [],
+                    allowsNull: true,
+                    hasDefault: true,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+                'extra' => new PropertyBlueprint(
+                    name: 'extra',
+                    sourceKey: 'extra',
+                    types: [new TypeCandidate('object', true)],
+                    allowsNull: true,
+                    hasDefault: true,
+                    defaultValue: null,
+                    inConstructor: true,
+                ),
+                'status' => new PropertyBlueprint(
+                    name: 'status',
+                    sourceKey: 'status',
+                    types: [new TypeCandidate(UnitStatus::class, false)],
+                    allowsNull: false,
+                    hasDefault: true,
+                    defaultValue: UnitStatus::ACTIVE,
+                    inConstructor: true,
+                ),
+            ],
+        );
+
+        $code = $compiler->compile($blueprint);
+
+        self::assertStringContainsString("'payload' => \$hydrator->extractValue(\$dto->payload),", $code);
+        self::assertStringContainsString("'extra' => \$hydrator->extractValue(\$dto->extra),", $code);
+        self::assertStringContainsString("'status' => \$dto->status->name,", $code);
     }
 }

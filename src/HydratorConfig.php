@@ -11,7 +11,7 @@ final readonly class HydratorConfig
      */
     public function __construct(
         public string $cacheDir,
-        public HydratorMode $mode = HydratorMode::DEV
+        public HydratorMode $mode = HydratorMode::PROD
     ) {
     }
 }

@@ -63,7 +63,7 @@ interface HydratorInterface
     public function toJson(object $dto, int $flags = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE): string;
 
     /**
-     * Pre-compile and cache closures for a DTO class.
+     * Pre-compile and cache closures for a DTO class and its nested DTO dependencies.
      *
      * @param class-string $className
      * @throws CompilationException

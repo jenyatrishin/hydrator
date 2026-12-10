@@ -218,6 +218,8 @@ final class NdjsonStreamDecoderTest extends TestCase
         yield 'truncated json object' => ["{\"id\":1\n"];
         yield 'two objects on one line' => ["{\"id\":1} {\"id\":2}\n"];
         yield 'invalid syntax' => ["{invalid}\n"];
+        yield 'leading null byte' => ["\x00{\"id\":1}\n"];
+        yield 'leading vertical tab' => ["\v{\"id\":1}\n"];
     }
 
     /**

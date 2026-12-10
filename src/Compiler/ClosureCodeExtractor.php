@@ -65,10 +65,20 @@ final class ClosureCodeExtractor
         'static' => true,
     ];
 
+    private const int MAX_TOKEN_CACHE_FILES = 64;
+
     /**
      * @var array<string, array{mtime: int, size: int, tokens: array<int, PhpToken>}>
      */
     private array $fileTokensCache = [];
+
+    /**
+     * Clear the in-memory tokenized file cache.
+     */
+    public function clearCache(): void
+    {
+        $this->fileTokensCache = [];
+    }
 
     /**
      * @throws RuntimeException
@@ -197,6 +207,13 @@ final class ClosureCodeExtractor
         /** @var array<int, PhpToken> $tokens */
         $tokens = PhpToken::tokenize($source);
         if ($mtime !== false && $size !== false) {
+            if (!isset($this->fileTokensCache[$fileName]) && count($this->fileTokensCache) >= self::MAX_TOKEN_CACHE_FILES) {
+                $oldestKey = array_key_first($this->fileTokensCache);
+                if ($oldestKey !== null) {// @phpstan-ignore-line
+                    unset($this->fileTokensCache[$oldestKey]);
+                }
+            }
+
             $this->fileTokensCache[$fileName] = [
                 'mtime' => $mtime,
                 'size' => $size,
@@ -308,6 +325,20 @@ final class ClosureCodeExtractor
 
             if (count($candidates) === 1 && $candidates[0]['argName'] === null) {
                 return $candidates[0];
+            }
+
+            $allPositional = true;
+            foreach ($candidates as $candidate) {
+                if ($candidate['argName'] !== null) {
+                    $allPositional = false;
+                    break;
+                }
+            }
+
+            if ($allPositional && count($candidates) > 1) {
+                throw new RuntimeException(
+                    "Multiple positional closures found on {$fileName}:{$startLine}; cannot disambiguate argument '{$namedArgument}' for AOT compilation. Place each closure on its own line or use named arguments."
+                );
             }
 
             throw new RuntimeException(
@@ -693,6 +724,8 @@ final class ClosureCodeExtractor
 
         /** @var list<SignatureState> $sigStack */
         $sigStack = [];
+        /** @var list<array{bracketDepth: int, parenDepth: int}> $attrStack */
+        $attrStack = [];
         $inCatch = false;
         $catchParenDepth = 0;
 
@@ -781,6 +814,30 @@ final class ClosureCodeExtractor
             $inDefaultValue = $activeSig !== null && $activeSig['inDefaultValue'];
             $inReturnType = $activeSig !== null && $activeSig['inReturnType'];
 
+            if ($token->is(T_ATTRIBUTE)) {
+                $attrStack[] = ['bracketDepth' => 1, 'parenDepth' => 0];
+            } elseif ($attrStack !== []) {
+                $attrTopIdx = array_key_last($attrStack);
+                if ($token->text === '[') {
+                    $attrStack[$attrTopIdx]['bracketDepth']++;
+                } elseif ($token->text === ']') {
+                    $attrStack[$attrTopIdx]['bracketDepth']--;
+                    if ($attrStack[$attrTopIdx]['bracketDepth'] <= 0) {
+                        array_pop($attrStack);
+                    }
+                } elseif ($token->text === '(') {
+                    $attrStack[$attrTopIdx]['parenDepth']++;
+                } elseif ($token->text === ')' && $attrStack[$attrTopIdx]['parenDepth'] > 0) {
+                    $attrStack[$attrTopIdx]['parenDepth']--;
+                }
+            }
+
+            $activeAttr = $attrStack !== [] ? $attrStack[array_key_last($attrStack)] : null;
+            $isAttributeNamePosition = $activeAttr !== null
+                && $activeAttr['bracketDepth'] === 1
+                && $activeAttr['parenDepth'] === 0
+                && ($prevToken?->is(T_ATTRIBUTE) === true || $prevToken?->text === ',');
+
             if (!$inSignature) {
                 if ($token->is(T_CATCH)) {
                     $inCatch = true;
@@ -835,7 +892,7 @@ final class ClosureCodeExtractor
                 if ($nextToken?->text === '=') {
                     unset($typedParamClasses[$token->text]);
                 } else {
-                    $this->validateInstanceAccess($token->text, $typedParamClasses, $tokens, $nextIdx, $fileName, $startLine);
+                    $this->validateInstanceAccess($token->text, $typedParamClasses, $tokens, $prevToken, $nextIdx, $fileName, $startLine);
                 }
             }
 
@@ -876,6 +933,7 @@ final class ClosureCodeExtractor
                     $prevToken?->is([T_NEW, T_INSTANCEOF, T_ATTRIBUTE, T_EXTENDS, T_IMPLEMENTS]) === true
                     || $nextToken?->is(T_DOUBLE_COLON) === true
                     || $isClassTypePosition
+                    || $isAttributeNamePosition
                 );
 
                 if ($isClassContext && !isset(self::BUILTIN_TYPES[$lower]) && !isset(self::RELATIVE_CLASS_KEYWORDS[$lower])) {
@@ -1017,6 +1075,7 @@ final class ClosureCodeExtractor
         string $varName,
         array $typedParamClasses,
         array $tokens,
+        ?PhpToken $prevToken,
         ?int $nextIdx,
         string $fileName,
         int $startLine,
@@ -1048,10 +1107,39 @@ final class ClosureCodeExtractor
             return;
         }
 
-        if ($refClass->hasProperty($memberName) && !$refClass->getProperty($memberName)->isPublic()) {
-            throw new RuntimeException(
-                "Non-public property {$refClass->getName()}::\${$memberName} cannot be accessed inside AOT-compiled closures in {$fileName}:{$startLine}"
-            );
+        if ($refClass->hasProperty($memberName)) {
+            $refProp = $refClass->getProperty($memberName);
+            if (!$refProp->isPublic()) {
+                throw new RuntimeException(
+                    "Non-public property {$refClass->getName()}::\${$memberName} cannot be accessed inside AOT-compiled closures in {$fileName}:{$startLine}"
+                );
+            }
+
+            $isMutation = $prevToken?->is([T_INC, T_DEC]) === true
+                || $afterMemberToken?->text === '='
+                || $afterMemberToken?->is([
+                    T_INC,
+                    T_DEC,
+                    T_PLUS_EQUAL,
+                    T_MINUS_EQUAL,
+                    T_MUL_EQUAL,
+                    T_DIV_EQUAL,
+                    T_CONCAT_EQUAL,
+                    T_MOD_EQUAL,
+                    T_POW_EQUAL,
+                    T_AND_EQUAL,
+                    T_OR_EQUAL,
+                    T_XOR_EQUAL,
+                    T_SL_EQUAL,
+                    T_SR_EQUAL,
+                    T_COALESCE_EQUAL,
+                ]) === true;
+
+            if ($isMutation && ($refProp->isPrivateSet() || $refProp->isProtectedSet())) {
+                throw new RuntimeException(
+                    "Property {$refClass->getName()}::\${$memberName} has non-public set visibility and cannot be mutated inside AOT-compiled closures in {$fileName}:{$startLine}"
+                );
+            }
         }
     }
 

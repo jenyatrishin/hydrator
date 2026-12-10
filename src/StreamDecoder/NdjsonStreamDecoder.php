@@ -12,6 +12,7 @@ use RuntimeException;
 final readonly class NdjsonStreamDecoder implements StreamDecoderInterface
 {
     private const int READ_CHUNK_SIZE = 8192;
+    private const string WHITESPACE_CHARS = " \t\r\n";
 
     /** @var int<1, max> */
     private int $maxLineLength;
@@ -79,7 +80,7 @@ final readonly class NdjsonStreamDecoder implements StreamDecoderInterface
                 );
             }
 
-            $trimmed = \trim($lineContent);
+            $trimmed = \trim($lineContent, self::WHITESPACE_CHARS);
             if ($trimmed === '') {
                 continue;
             }
@@ -115,6 +116,11 @@ final readonly class NdjsonStreamDecoder implements StreamDecoderInterface
 
             $chunk = \fgets($stream, $readBytes + 1);
             if ($chunk === false) {
+                $meta = \stream_get_meta_data($stream);
+                if ($meta['timed_out']) {
+                    throw new RuntimeException('Stream read timed out.');
+                }
+
                 if (!\feof($stream)) {
                     throw new RuntimeException('Failed to read from stream.');
                 }

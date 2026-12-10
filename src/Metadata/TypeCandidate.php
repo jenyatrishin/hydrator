@@ -6,6 +6,7 @@ namespace Jentry\Hydrator\Metadata;
 use BackedEnum;
 use DateTimeInterface;
 use InvalidArgumentException;
+use ReflectionClass;
 
 final readonly class TypeCandidate
 {
@@ -66,6 +67,14 @@ final readonly class TypeCandidate
     /**
      * @return bool
      */
+    public function isUnitEnum(): bool
+    {
+        return !$this->isBuiltin && !$this->isEnum() && enum_exists($this->name);
+    }
+
+    /**
+     * @return bool
+     */
     public function isDateTime(): bool
     {
         return !$this->isBuiltin && is_a($this->name, DateTimeInterface::class, true);
@@ -76,11 +85,19 @@ final readonly class TypeCandidate
      */
     public function isDto(): bool
     {
-        return !$this->isBuiltin
-            && !$this->isEnum()
-            && !enum_exists($this->name)
-            && !$this->isDateTime()
-            && class_exists($this->name);
+        if (
+            $this->isBuiltin
+            || $this->isEnum()
+            || enum_exists($this->name)
+            || $this->isDateTime()
+            || !class_exists($this->name)
+        ) {
+            return false;
+        }
+
+        $ref = new ReflectionClass($this->name);
+
+        return !$ref->isInternal() && $ref->isInstantiable();
     }
 
     /**

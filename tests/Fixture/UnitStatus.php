@@ -7,4 +7,5 @@ enum UnitStatus
 {
     case ACTIVE;
     case INACTIVE;
+    case ARCHIVED;
 }
